@@ -43,6 +43,7 @@ public class ModerationCloudRunDispatchAdapter implements ModerationDispatchPort
     private final String acrcloudAccessKey;
     private final String acrcloudAccessSecret;
     private final String geminiApiKey;
+    private final boolean inlineSecrets;
     private final ModerationConfigMongoRepository configRepository;
     private final RestClient restClient;
     private GoogleCredentials credentials;
@@ -58,7 +59,8 @@ public class ModerationCloudRunDispatchAdapter implements ModerationDispatchPort
             @Value("${mediastore.acrcloud.host:}") String acrcloudHost,
             @Value("${mediastore.acrcloud.accessKey:}") String acrcloudAccessKey,
             @Value("${mediastore.acrcloud.accessSecret:}") String acrcloudAccessSecret,
-            @Value("${mediastore.gemini.apiKey:}") String geminiApiKey
+            @Value("${mediastore.gemini.apiKey:}") String geminiApiKey,
+            @Value("${mediastore.jobs.inlineSecrets:true}") boolean inlineSecrets
     ) {
         this.config = config;
         this.configRepository = configRepository;
@@ -71,6 +73,7 @@ public class ModerationCloudRunDispatchAdapter implements ModerationDispatchPort
         this.acrcloudAccessKey = acrcloudAccessKey;
         this.acrcloudAccessSecret = acrcloudAccessSecret;
         this.geminiApiKey = geminiApiKey;
+        this.inlineSecrets = inlineSecrets;
         this.restClient = RestClient.create();
         initCredentials();
     }
@@ -119,12 +122,15 @@ public class ModerationCloudRunDispatchAdapter implements ModerationDispatchPort
         if (job.getSourceFileName() != null) envVars.add(env("SOURCE_FILE_NAME", job.getSourceFileName()));
         envVars.add(env("CALLBACK_URL", callbackUrl));
         envVars.add(env("HEARTBEAT_URL", heartbeatUrl));
-        envVars.add(env("MODERATION_SECRET", moderationSecret));
+        // When false, the job reads these from its own Secret Manager env, so they never land in execution metadata.
+        if (inlineSecrets) envVars.add(env("MODERATION_SECRET", moderationSecret));
 
         // R2 credentials
         envVars.add(env("R2_ENDPOINT", r2Endpoint));
-        envVars.add(env("R2_ACCESS_KEY_ID", r2AccessKeyId));
-        envVars.add(env("R2_SECRET_ACCESS_KEY", r2SecretAccessKey));
+        if (inlineSecrets) {
+            envVars.add(env("R2_ACCESS_KEY_ID", r2AccessKeyId));
+            envVars.add(env("R2_SECRET_ACCESS_KEY", r2SecretAccessKey));
+        }
         envVars.add(env("R2_BUCKET", r2Bucket));
 
         // Entry metadata for Gemini text analysis
@@ -137,11 +143,13 @@ public class ModerationCloudRunDispatchAdapter implements ModerationDispatchPort
 
         // ACRCloud credentials
         if (isNotBlank(acrcloudHost)) envVars.add(env("ACRCLOUD_HOST", acrcloudHost));
-        if (isNotBlank(acrcloudAccessKey)) envVars.add(env("ACRCLOUD_ACCESS_KEY", acrcloudAccessKey));
-        if (isNotBlank(acrcloudAccessSecret)) envVars.add(env("ACRCLOUD_ACCESS_SECRET", acrcloudAccessSecret));
+        if (inlineSecrets) {
+            if (isNotBlank(acrcloudAccessKey)) envVars.add(env("ACRCLOUD_ACCESS_KEY", acrcloudAccessKey));
+            if (isNotBlank(acrcloudAccessSecret)) envVars.add(env("ACRCLOUD_ACCESS_SECRET", acrcloudAccessSecret));
 
-        // Gemini API key
-        envVars.add(env("GEMINI_API_KEY", geminiApiKey));
+            // Gemini API key
+            envVars.add(env("GEMINI_API_KEY", geminiApiKey));
+        }
 
         // Business rules prompt from admin config (shared MongoDB)
         configRepository.findByTenantId(job.getTenantId()).ifPresent(cfg -> {

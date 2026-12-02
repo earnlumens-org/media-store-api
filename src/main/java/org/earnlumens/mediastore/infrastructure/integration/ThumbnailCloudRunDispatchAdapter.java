@@ -12,6 +12,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -29,15 +30,18 @@ public class ThumbnailCloudRunDispatchAdapter implements ThumbnailDispatchPort {
 
     private final ThumbnailConfig config;
     private final String thumbnailSecret;
+    private final boolean inlineSecrets;
     private final RestClient restClient;
     private GoogleCredentials credentials;
 
     public ThumbnailCloudRunDispatchAdapter(
             ThumbnailConfig config,
-            @Value("${mediastore.internal.thumbnailSecret}") String thumbnailSecret
+            @Value("${mediastore.internal.thumbnailSecret}") String thumbnailSecret,
+            @Value("${mediastore.jobs.inlineSecrets:true}") boolean inlineSecrets
     ) {
         this.config = config;
         this.thumbnailSecret = thumbnailSecret;
+        this.inlineSecrets = inlineSecrets;
         this.restClient = RestClient.create();
         initCredentials();
     }
@@ -77,23 +81,25 @@ public class ThumbnailCloudRunDispatchAdapter implements ThumbnailDispatchPort {
         String callbackUrl = config.getCallbackBaseUrl() + "/api/internal/thumbnail/complete";
         String heartbeatUrl = config.getCallbackBaseUrl() + "/api/internal/thumbnail/heartbeat";
 
+        List<Map<String, String>> envVars = new ArrayList<>(List.of(
+                env("JOB_ID", job.getId()),
+                env("TENANT_ID", job.getTenantId()),
+                env("OWNER_ID", job.getOwnerId()),
+                env("KIND", job.getKind().name()),
+                env("SOURCE_R2_KEY", job.getSourceR2Key()),
+                env("OUTPUT_R2_PREFIX", job.getOutputR2Prefix()),
+                env("VARIANT_WIDTHS", config.getVariantWidths()),
+                env("MIN_SHORTEST_SIDE_PX", Integer.toString(config.getMinShortestSidePx())),
+                env("CALLBACK_URL", callbackUrl),
+                env("HEARTBEAT_URL", heartbeatUrl)
+        ));
+        // When false, the job reads the secret from its own Secret Manager env, so it never lands in execution metadata.
+        if (inlineSecrets) envVars.add(env("THUMBNAIL_SECRET", thumbnailSecret));
+
         Map<String, Object> payload = Map.of(
                 "overrides", Map.of(
                         "containerOverrides", List.of(Map.of(
-                                "env", List.of(
-                                        env("JOB_ID", job.getId()),
-                                        env("TENANT_ID", job.getTenantId()),
-                                        env("OWNER_ID", job.getOwnerId()),
-                                        env("KIND", job.getKind().name()),
-                                        env("SOURCE_R2_KEY", job.getSourceR2Key()),
-                                        env("OUTPUT_R2_PREFIX", job.getOutputR2Prefix()),
-                                        env("VARIANT_WIDTHS", config.getVariantWidths()),
-                                        env("MIN_SHORTEST_SIDE_PX",
-                                                Integer.toString(config.getMinShortestSidePx())),
-                                        env("CALLBACK_URL", callbackUrl),
-                                        env("HEARTBEAT_URL", heartbeatUrl),
-                                        env("THUMBNAIL_SECRET", thumbnailSecret)
-                                )
+                                "env", envVars
                         ))
                 )
         );

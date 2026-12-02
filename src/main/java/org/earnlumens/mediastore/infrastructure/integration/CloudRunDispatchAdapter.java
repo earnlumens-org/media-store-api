@@ -12,6 +12,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -34,15 +35,18 @@ public class CloudRunDispatchAdapter implements TranscodingDispatchPort {
 
     private final TranscodingConfig config;
     private final String transcodingSecret;
+    private final boolean inlineSecrets;
     private final RestClient restClient;
     private GoogleCredentials credentials;
 
     public CloudRunDispatchAdapter(
             TranscodingConfig config,
-            @Value("${mediastore.internal.transcodingSecret}") String transcodingSecret
+            @Value("${mediastore.internal.transcodingSecret}") String transcodingSecret,
+            @Value("${mediastore.jobs.inlineSecrets:true}") boolean inlineSecrets
     ) {
         this.config = config;
         this.transcodingSecret = transcodingSecret;
+        this.inlineSecrets = inlineSecrets;
         this.restClient = RestClient.create();
         initCredentials();
     }
@@ -82,19 +86,22 @@ public class CloudRunDispatchAdapter implements TranscodingDispatchPort {
         String callbackUrl = config.getCallbackBaseUrl() + "/api/internal/transcoding/complete";
         String heartbeatUrl = config.getCallbackBaseUrl() + "/api/internal/transcoding/heartbeat";
 
+        List<Map<String, String>> envVars = new ArrayList<>(List.of(
+                env("JOB_ID", job.getId()),
+                env("SOURCE_R2_KEY", job.getSourceR2Key()),
+                env("ENTRY_ID", job.getEntryId()),
+                env("TENANT_ID", job.getTenantId()),
+                env("ASSET_ID", job.getAssetId()),
+                env("CALLBACK_URL", callbackUrl),
+                env("HEARTBEAT_URL", heartbeatUrl)
+        ));
+        // When false, the job reads the secret from its own Secret Manager env, so it never lands in execution metadata.
+        if (inlineSecrets) envVars.add(env("TRANSCODING_SECRET", transcodingSecret));
+
         Map<String, Object> payload = Map.of(
                 "overrides", Map.of(
                         "containerOverrides", List.of(Map.of(
-                                "env", List.of(
-                                        env("JOB_ID", job.getId()),
-                                        env("SOURCE_R2_KEY", job.getSourceR2Key()),
-                                        env("ENTRY_ID", job.getEntryId()),
-                                        env("TENANT_ID", job.getTenantId()),
-                                        env("ASSET_ID", job.getAssetId()),
-                                        env("CALLBACK_URL", callbackUrl),
-                                        env("HEARTBEAT_URL", heartbeatUrl),
-                                        env("TRANSCODING_SECRET", transcodingSecret)
-                                )
+                                "env", envVars
                         ))
                 )
         );
