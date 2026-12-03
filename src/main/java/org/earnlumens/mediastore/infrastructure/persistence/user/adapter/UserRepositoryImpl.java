@@ -10,6 +10,7 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
 import org.springframework.data.mongodb.core.query.Update;
+import org.springframework.data.mongodb.core.schema.JsonSchemaObject;
 import org.springframework.stereotype.Repository;
 
 import java.time.Instant;
@@ -71,10 +72,15 @@ public class UserRepositoryImpl implements UserRepository {
 
     @Override
     public Optional<User> consumeTempUUID(String tempUUID, Instant issuedNotBefore) {
-        Query query = Query.query(Criteria.where("tempUUID").is(tempUUID)
-                .and("tempUUIDCreatedAt").gte(issuedNotBefore));
         Update update = new Update().unset("tempUUID").unset("tempUUIDCreatedAt");
-        return Optional.ofNullable(mongoTemplate.findAndModify(query, update, RETURN_PREVIOUS, UserEntity.class))
+        return Optional.ofNullable(mongoTemplate.findAndModify(
+                        tempUUIDRedemptionQuery(tempUUID, issuedNotBefore), update, RETURN_PREVIOUS, UserEntity.class))
                 .map(userMapper::toModel);
+    }
+
+    static Query tempUUIDRedemptionQuery(String tempUUID, Instant issuedNotBefore) {
+        // $type must be explicit: the planner only picks the partial idx_user_temp_uuid if the query implies its filter.
+        return Query.query(Criteria.where("tempUUID").is(tempUUID).type(JsonSchemaObject.Type.stringType())
+                .and("tempUUIDCreatedAt").gte(issuedNotBefore));
     }
 }

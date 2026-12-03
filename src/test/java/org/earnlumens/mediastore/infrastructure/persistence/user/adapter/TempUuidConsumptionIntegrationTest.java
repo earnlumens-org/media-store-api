@@ -13,6 +13,7 @@ import org.earnlumens.mediastore.application.user.UserService;
 import org.earnlumens.mediastore.domain.media.repository.CollectionRepository;
 import org.earnlumens.mediastore.domain.media.repository.EntryRepository;
 import org.earnlumens.mediastore.domain.user.model.User;
+import org.earnlumens.mediastore.infrastructure.config.AuthIndexMigration;
 import org.earnlumens.mediastore.infrastructure.persistence.user.mapper.UserMapperImpl;
 import org.earnlumens.mediastore.infrastructure.persistence.user.repository.UserMongoRepository;
 import org.junit.jupiter.api.AfterAll;
@@ -71,6 +72,7 @@ class TempUuidConsumptionIntegrationTest {
     @BeforeEach
     void freshDatabase() {
         template = new MongoTemplate(client, "tuuid_" + UUID.randomUUID().toString().replace("-", ""));
+        new AuthIndexMigration(template).run(null);
         UserMongoRepository mongoRepository =
                 new MongoRepositoryFactory(template).getRepository(UserMongoRepository.class);
         UserRepositoryImpl repository = new UserRepositoryImpl(mongoRepository, new UserMapperImpl(), template);
@@ -157,6 +159,23 @@ class TempUuidConsumptionIntegrationTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void redemptionQuery_usesTempUuidIndex() {
+        for (int i = 0; i < 50; i++) {
+            insertUser("u" + i, Instant.now());
+        }
+        Document findAndModify = new Document("findAndModify", COLLECTION)
+                .append("query", UserRepositoryImpl.tempUUIDRedemptionQuery(
+                        UUID.randomUUID().toString(), Instant.now().minus(Duration.ofMinutes(2))).getQueryObject())
+                .append("update", new Document("$unset", new Document("tempUUID", "").append("tempUUIDCreatedAt", "")));
+
+        Document explain = template.getDb().runCommand(
+                new Document("explain", findAndModify).append("verbosity", "queryPlanner"));
+
+        String winningPlan = explain.get("queryPlanner", Document.class).get("winningPlan", Document.class).toJson();
+        assertThat(winningPlan).contains("\"IXSCAN\"").contains("\"idx_user_temp_uuid\"").doesNotContain("COLLSCAN");
     }
 
     private String insertUser(String id, Instant tempUUIDCreatedAt) {

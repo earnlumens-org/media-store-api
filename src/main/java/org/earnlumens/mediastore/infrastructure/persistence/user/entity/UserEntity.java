@@ -67,7 +67,7 @@ public class UserEntity {
 
     private LocalDateTime lastStrikeAt;
 
-    // Proposed, NOT yet created in Atlas (auto-index-creation is disabled) — see SECURITY-TODO.md §5.
+    // Created explicitly by AuthIndexMigration (auto-index-creation is disabled).
     @Indexed(name = "idx_user_temp_uuid", unique = true, partialFilter = "{ 'tempUUID': { '$type': 'string' } }")
     @Size(max = 50)
     private String tempUUID;
