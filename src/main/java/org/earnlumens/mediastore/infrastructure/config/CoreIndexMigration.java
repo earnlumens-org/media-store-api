@@ -11,6 +11,7 @@ import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.stereotype.Component;
 
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Startup migration for the <b>core</b> indexes of {@code entries},
@@ -66,6 +67,11 @@ public class CoreIndexMigration implements ApplicationRunner {
         static IndexSpec uniquePartial(String collection, String name, Document keys, Document filter) {
             return new IndexSpec(collection, name, keys,
                     new IndexOptions().name(name).unique(true).partialFilterExpression(filter));
+        }
+
+        static IndexSpec ttlAt(String collection, String name, String field) {
+            return new IndexSpec(collection, name, new Document(field, 1),
+                    new IndexOptions().name(name).expireAfter(0L, TimeUnit.SECONDS));
         }
     }
 
@@ -137,7 +143,10 @@ public class CoreIndexMigration implements ApplicationRunner {
                 IndexSpec.unique("favorites", "idx_tenant_user_item",
                         new Document("tenantId", 1).append("userId", 1).append("itemId", 1)),
                 IndexSpec.of("favorites", "idx_tenant_user_added",
-                        new Document("tenantId", 1).append("userId", 1).append("addedAt", -1))
+                        new Document("tenantId", 1).append("userId", 1).append("addedAt", -1)),
+
+                // refresh_token_families (docs/AUTH.md) — purged once the family's absolute expiry passes
+                IndexSpec.ttlAt("refresh_token_families", "idx_rtf_expires_ttl", "expiresAt")
         );
     }
 

@@ -313,4 +313,55 @@ class JwtUtilsTest {
 
         assertFalse(jwtUtils.isAccessTokenShaped(claims));
     }
+
+    @Test
+    void familyRefreshToken_carriesFidJtiAndTheGivenExpiry() {
+        User user = new User();
+        user.setOauthUserId("oauth-id");
+        user.setUsername("user123");
+        Date exp = new Date((System.currentTimeMillis() / 1000 + 3_600) * 1000);
+
+        Claims claims = jwtUtils.getAllClaimsFromToken(
+                jwtUtils.generateRefreshToken(user, "acme", "fam-1", "jti-1", exp));
+
+        assertEquals("fam-1", jwtUtils.getFamilyIdFromClaims(claims));
+        assertEquals("jti-1", claims.getId());
+        assertEquals("acme", jwtUtils.getTenantIdFromClaims(claims));
+        assertEquals(exp, claims.getExpiration());
+    }
+
+    @Test
+    void rotatedRefreshToken_keepsIdentityTenantAndAbsoluteExpiry_neverBearer() {
+        ReflectionTestUtils.setField(jwtUtils, "jwtExpirationMs", 780_000);
+        User user = new User();
+        user.setOauthUserId("oauth-id");
+        user.setDisplayName("Display");
+        user.setUsername("user123");
+        user.setOauthProvider("x");
+        // Near the end of its life the span iat→exp is shorter than an access token's.
+        Date exp = new Date((System.currentTimeMillis() / 1000 + 120) * 1000);
+        Claims original = jwtUtils.getAllClaimsFromToken(
+                jwtUtils.generateRefreshToken(user, "acme", "fam-1", "jti-1", exp));
+
+        Claims rotated = jwtUtils.getAllClaimsFromToken(
+                jwtUtils.generateRotatedRefreshToken(original, "fam-1", "jti-2"));
+
+        assertEquals("oauth-id", rotated.getSubject());
+        assertEquals("user123", rotated.get("username"));
+        assertEquals("acme", jwtUtils.getTenantIdFromClaims(rotated));
+        assertEquals("fam-1", jwtUtils.getFamilyIdFromClaims(rotated));
+        assertEquals("jti-2", rotated.getId());
+        assertEquals(exp, rotated.getExpiration());
+        assertFalse(jwtUtils.isAccessTokenShaped(rotated));
+    }
+
+    @Test
+    void legacyRefreshToken_hasNoFamilyId() {
+        User user = new User();
+        user.setOauthUserId("oauth-id");
+        Claims claims = jwtUtils.getAllClaimsFromToken(jwtUtils.generateRefreshToken(user, "acme"));
+
+        assertNull(jwtUtils.getFamilyIdFromClaims(claims));
+        assertNull(claims.getId());
+    }
 }

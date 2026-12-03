@@ -2,6 +2,7 @@ package org.earnlumens.mediastore.web.media;
 
 import io.jsonwebtoken.Claims;
 import jakarta.servlet.http.Cookie;
+import org.earnlumens.mediastore.application.auth.RefreshTokenRotationService;
 import org.earnlumens.mediastore.application.media.MediaEntitlementService;
 import org.earnlumens.mediastore.domain.media.dto.response.MediaEntitlementResponse;
 import org.earnlumens.mediastore.infrastructure.security.jwt.JwtUtils;
@@ -45,6 +46,7 @@ class MediaEntitlementControllerTest {
     private JwtUtils jwtUtils;
     private TenantResolver tenantResolver;
     private MediaEntitlementService mediaEntitlementService;
+    private RefreshTokenRotationService rotationService;
 
     @BeforeEach
     void setUp() {
@@ -62,6 +64,10 @@ class MediaEntitlementControllerTest {
         RefreshCookieAuthFilter cookieFilter = new RefreshCookieAuthFilter();
         ReflectionTestUtils.setField(cookieFilter, "jwtUtils", jwtUtils);
         ReflectionTestUtils.setField(cookieFilter, "cookieName", COOKIE_NAME);
+        rotationService = mock(RefreshTokenRotationService.class);
+        when(rotationService.isEnabled()).thenReturn(true);
+        when(rotationService.isUsable(any(), any(), any(), any(), any())).thenReturn(true);
+        ReflectionTestUtils.setField(cookieFilter, "rotationService", rotationService);
 
         mockMvc = MockMvcBuilders.standaloneSetup(controller)
                 .addFilters(cookieFilter)
@@ -151,6 +157,33 @@ class MediaEntitlementControllerTest {
     }
 
     // ─── 2) Valid cookie, not owner, no entitlement → 403 ─────
+
+    @Test
+    void supersededOrRevokedCookie_isTreatedAsAnonymous() throws Exception {
+        configureValidToken();
+        when(rotationService.isUsable(any(), eq(USER_ID), any(), any(), eq(VALID_TOKEN))).thenReturn(false);
+        when(mediaEntitlementService.check(TENANT_ID, null, ENTRY_ID)).thenReturn(denied());
+
+        mockMvc.perform(get("/api/media/entitlements/{entryId}", ENTRY_ID)
+                        .cookie(new Cookie(COOKIE_NAME, VALID_TOKEN)))
+                .andExpect(status().isForbidden());
+
+        verify(mediaEntitlementService).check(TENANT_ID, null, ENTRY_ID);
+        verify(mediaEntitlementService, never()).check(TENANT_ID, USER_ID, ENTRY_ID);
+    }
+
+    @Test
+    void rotationDisabled_skipsFamilyLookup() throws Exception {
+        configureValidToken();
+        when(rotationService.isEnabled()).thenReturn(false);
+        when(mediaEntitlementService.check(TENANT_ID, USER_ID, ENTRY_ID)).thenReturn(allowed());
+
+        mockMvc.perform(get("/api/media/entitlements/{entryId}", ENTRY_ID)
+                        .cookie(new Cookie(COOKIE_NAME, VALID_TOKEN)))
+                .andExpect(status().isOk());
+
+        verify(rotationService, never()).isUsable(any(), any(), any(), any(), any());
+    }
 
     @Test
     void validCookie_notOwner_noEntitlement_returns403() throws Exception {

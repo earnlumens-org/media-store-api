@@ -4,10 +4,14 @@ import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.earnlumens.mediastore.application.auth.AuthService;
+import org.earnlumens.mediastore.application.auth.RefreshTokenRotationService;
 import org.earnlumens.mediastore.application.user.UserService;
 import org.earnlumens.mediastore.domain.user.model.User;
 import org.earnlumens.mediastore.infrastructure.security.jwt.JwtUtils;
 import org.earnlumens.mediastore.infrastructure.tenant.TenantContext;
+import io.jsonwebtoken.Claims;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseCookie;
 import org.springframework.http.ResponseEntity;
@@ -17,7 +21,9 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -26,9 +32,12 @@ import java.util.UUID;
 @RequestMapping("/api/auth")
 public class AuthController {
 
+    private static final Logger log = LoggerFactory.getLogger(AuthController.class);
+
     private final JwtUtils jwtUtils;
     private final AuthService authService;
     private final UserService userService;
+    private final RefreshTokenRotationService rotationService;
 
     /**
      * Cookie {@code Domain} attribute. Defaults to empty in the base
@@ -50,10 +59,12 @@ public class AuthController {
     @Value("${mediastore.app.jwtRefreshExpirationMs}")
     private int cookieExpirationMs;
 
-    public AuthController(JwtUtils jwtUtils, AuthService authService, UserService userService) {
+    public AuthController(JwtUtils jwtUtils, AuthService authService, UserService userService,
+                          RefreshTokenRotationService rotationService) {
         this.jwtUtils = jwtUtils;
         this.authService = authService;
         this.userService = userService;
+        this.rotationService = rotationService;
     }
 
     @PostMapping("/session")
@@ -100,26 +111,24 @@ public class AuthController {
         String tenantId = TenantContext.require();
 
         String accessToken = jwtUtils.generateJwtToken(user);
-        String refreshToken = jwtUtils.generateRefreshToken(user, tenantId);
+        String refreshToken;
+        if (rotationService.isEnabled()) {
+            Date expiration = jwtUtils.newRefreshExpiration();
+            RefreshTokenRotationService.FamilyIds ids =
+                    rotationService.startFamily(tenantId, user.getOauthUserId(), expiration.toInstant());
+            refreshToken = jwtUtils.generateRefreshToken(user, tenantId, ids.familyId(), ids.jti(), expiration);
+        } else {
+            refreshToken = jwtUtils.generateRefreshToken(user, tenantId);
+        }
 
-        response.addHeader("Set-Cookie", buildSessionCookie(refreshToken).toString());
+        response.addHeader("Set-Cookie", buildSessionCookie(refreshToken, Duration.ofMillis(cookieExpirationMs)).toString());
         return ResponseEntity.ok(Map.of("accessToken", accessToken));
     }
 
     @PostMapping("/refresh")
-    public ResponseEntity<?> refreshAccessToken(HttpServletRequest request) {
+    public ResponseEntity<?> refreshAccessToken(HttpServletRequest request, HttpServletResponse response) {
         try {
-            Cookie[] cookies = request.getCookies();
-            if (cookies == null || cookies.length == 0) {
-                return unauthorizedResponse();
-            }
-
-            String refreshToken = Arrays.stream(cookies)
-                    .filter(c -> cookieName.equals(c.getName()))
-                    .map(Cookie::getValue)
-                    .findFirst()
-                    .orElse(null);
-
+            String refreshToken = readRefreshCookie(request);
             if (refreshToken == null || !jwtUtils.validateJwtToken(refreshToken)) {
                 return unauthorizedResponse();
             }
@@ -159,6 +168,28 @@ public class AuthController {
                 }
             }
 
+            if (rotationService.isEnabled()) {
+                if (oauthUserId == null) {
+                    return unauthorizedResponse();
+                }
+                RefreshTokenRotationService.Rotation rotation = rotationService.rotate(
+                        tokenTenant, oauthUserId, jwtUtils.getFamilyIdFromClaims(claims), claims.getId(),
+                        refreshToken, claims.getExpiration().toInstant());
+                switch (rotation.outcome()) {
+                    case ROTATED -> {
+                        String rotated = jwtUtils.generateRotatedRefreshToken(claims, rotation.familyId(), rotation.jti());
+                        Duration remaining = Duration.between(Instant.now(), claims.getExpiration().toInstant());
+                        response.addHeader("Set-Cookie", buildSessionCookie(rotated, remaining).toString());
+                    }
+                    // Another tab rotated a moment ago; its response carries the new cookie.
+                    case GRACE -> { }
+                    default -> {
+                        response.addHeader("Set-Cookie", buildLogoutCookie().toString());
+                        return unauthorizedResponse();
+                    }
+                }
+            }
+
             // Mint with the user's CURRENT language preferences as claims
             // (P1-1) — the user doc was just loaded for the ban gate, so this
             // costs nothing extra. When the doc is missing, the token simply
@@ -171,11 +202,47 @@ public class AuthController {
     }
 
     @PostMapping("/logout")
-    public ResponseEntity<?> logout(HttpServletResponse response) {
+    public ResponseEntity<?> logout(HttpServletRequest request, HttpServletResponse response) {
+        if (rotationService.isEnabled()) {
+            revokeFamilyOf(readRefreshCookie(request));
+        }
         // Emit a cookie with the same name + Domain attributes as the live
         // session cookie but Max-Age=0, so the browser drops it immediately.
         response.addHeader("Set-Cookie", buildLogoutCookie().toString());
         return ResponseEntity.ok(Map.of("message", "Logged out successfully"));
+    }
+
+    /** Best effort: logout must clear the cookie even if revocation fails. */
+    private void revokeFamilyOf(String refreshToken) {
+        if (refreshToken == null) {
+            return;
+        }
+        try {
+            if (!jwtUtils.validateJwtToken(refreshToken)) {
+                return;
+            }
+            Claims claims = jwtUtils.getAllClaimsFromToken(refreshToken);
+            String tokenTenant = jwtUtils.getTenantIdFromClaims(claims);
+            if (tokenTenant == null || !tokenTenant.equals(TenantContext.require()) || claims.getSubject() == null) {
+                return;
+            }
+            rotationService.revoke(tokenTenant, claims.getSubject(), jwtUtils.getFamilyIdFromClaims(claims),
+                    refreshToken, claims.getExpiration().toInstant());
+        } catch (Exception e) {
+            log.warn("[Auth] Could not revoke refresh-token family on logout: {}", e.getClass().getSimpleName());
+        }
+    }
+
+    private String readRefreshCookie(HttpServletRequest request) {
+        Cookie[] cookies = request.getCookies();
+        if (cookies == null) {
+            return null;
+        }
+        return Arrays.stream(cookies)
+                .filter(c -> cookieName.equals(c.getName()))
+                .map(Cookie::getValue)
+                .findFirst()
+                .orElse(null);
     }
 
     /**
@@ -184,12 +251,12 @@ public class AuthController {
      * the cookie host-only and per-tenant. Setting a {@code Domain} attribute
      * here would re-introduce cross-tenant cookie leakage.
      */
-    private ResponseCookie buildSessionCookie(String refreshToken) {
+    private ResponseCookie buildSessionCookie(String refreshToken, Duration maxAge) {
         ResponseCookie.ResponseCookieBuilder builder = ResponseCookie.from(cookieName, refreshToken)
                 .httpOnly(true)
                 .secure(cookieSecure)
                 .path("/")
-                .maxAge(Duration.ofSeconds(cookieExpirationMs / 1000L))
+                .maxAge(maxAge.isNegative() ? Duration.ZERO : maxAge)
                 .sameSite("Strict");
         if (cookieDomain != null && !cookieDomain.isBlank()) {
             builder.domain(cookieDomain);

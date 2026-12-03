@@ -6,6 +6,7 @@ import jakarta.servlet.ServletException;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.earnlumens.mediastore.application.auth.RefreshTokenRotationService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -45,6 +46,9 @@ public class RefreshCookieAuthFilter extends OncePerRequestFilter {
     @Autowired
     private JwtUtils jwtUtils;
 
+    @Autowired
+    private RefreshTokenRotationService rotationService;
+
     @Value("${mediastore.sec.cookieName}")
     private String cookieName;
 
@@ -71,8 +75,10 @@ public class RefreshCookieAuthFilter extends OncePerRequestFilter {
 
         try {
             String refreshToken = extractRefreshToken(request);
-            if (refreshToken != null && jwtUtils.validateJwtToken(refreshToken)) {
-                Claims claims = jwtUtils.getAllClaimsFromToken(refreshToken);
+            Claims claims = refreshToken != null && jwtUtils.validateJwtToken(refreshToken)
+                    ? jwtUtils.getAllClaimsFromToken(refreshToken)
+                    : null;
+            if (claims != null && isRotationStateUsable(claims, refreshToken)) {
                 String userId = claims.getSubject();
 
                 Map<String, Object> attributes = new HashMap<>();
@@ -101,6 +107,13 @@ public class RefreshCookieAuthFilter extends OncePerRequestFilter {
         }
 
         filterChain.doFilter(request, response);
+    }
+
+    /** Superseded or revoked (reuse, logout) refresh tokens must not keep unlocking paid media. */
+    private boolean isRotationStateUsable(Claims claims, String refreshToken) {
+        return !rotationService.isEnabled() || rotationService.isUsable(
+                jwtUtils.getTenantIdFromClaims(claims), claims.getSubject(),
+                jwtUtils.getFamilyIdFromClaims(claims), claims.getId(), refreshToken);
     }
 
     private String extractRefreshToken(HttpServletRequest request) {

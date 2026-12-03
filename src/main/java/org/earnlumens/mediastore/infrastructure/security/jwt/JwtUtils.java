@@ -32,6 +32,9 @@ public class JwtUtils {
      */
     private static final long TOKEN_LIFESPAN_TOLERANCE_MS = 60_000;
 
+    /** Refresh-token family id (rotation). The token's own id travels in the standard {@code jti}. */
+    public static final String CLAIM_FAMILY_ID = "fid";
+
     @Value("${mediastore.app.jwtSecret}")
     private String jwtSecret;
 
@@ -99,6 +102,57 @@ public class JwtUtils {
      *                 org.earnlumens.mediastore.infrastructure.tenant.TenantContext#require()}.
      */
     public String generateRefreshToken(User user, String tenantId) {
+        return refreshTokenBuilder(user, tenantId, newRefreshExpiration())
+                .signWith(key())
+                .compact();
+    }
+
+    /**
+     * Refresh token that belongs to a rotation family (see
+     * {@code RefreshTokenRotationService}). {@code expiration} must be the
+     * same instant persisted as the family's {@code expiresAt}.
+     */
+    public String generateRefreshToken(User user, String tenantId, String familyId, String jti, Date expiration) {
+        return refreshTokenBuilder(user, tenantId, expiration)
+                .claim(CLAIM_FAMILY_ID, familyId)
+                .id(jti)
+                .signWith(key())
+                .compact();
+    }
+
+    /**
+     * Successor of a rotated refresh token: same identity, tenant and
+     * <b>absolute</b> expiry as the presented token (rotation never extends a
+     * session), new {@code fid}/{@code jti}.
+     */
+    public String generateRotatedRefreshToken(Claims claims, String familyId, String jti) {
+        String tenantId = getTenantIdFromClaims(claims);
+        if (tenantId == null || tenantId.isBlank()) {
+            throw new IllegalArgumentException("tenantId is required when issuing a refresh token");
+        }
+        return Jwts.builder()
+                .subject(claims.getSubject())
+                .claim("name", claims.get("name"))
+                .claim("username", claims.get("username"))
+                .claim("profile_image_url", claims.get("profile_image_url"))
+                .claim("oauth_provider", claims.get("oauth_provider"))
+                .claim("followers_count", claims.get("followers_count"))
+                .claim("tenant_id", tenantId)
+                .claim(CLAIM_FAMILY_ID, familyId)
+                .id(jti)
+                .issuedAt(new Date())
+                .expiration(claims.getExpiration())
+                .signWith(key())
+                .compact();
+    }
+
+    /** Whole seconds, so the persisted family expiry equals the JWT {@code exp} exactly. */
+    public Date newRefreshExpiration() {
+        long expMs = System.currentTimeMillis() + jwtRefreshExpirationMs;
+        return new Date(expMs - expMs % 1000);
+    }
+
+    private JwtBuilder refreshTokenBuilder(User user, String tenantId, Date expiration) {
         if (tenantId == null || tenantId.isBlank()) {
             throw new IllegalArgumentException("tenantId is required when issuing a refresh token");
         }
@@ -111,9 +165,13 @@ public class JwtUtils {
                 .claim("followers_count", user.getFollowersCount())
                 .claim("tenant_id", tenantId)
                 .issuedAt(new Date())
-                .expiration(new Date(System.currentTimeMillis() + jwtRefreshExpirationMs))
-                .signWith(key())
-                .compact();
+                .expiration(expiration);
+    }
+
+    /** {@code fid} claim, or {@code null} for refresh tokens minted before rotation existed. */
+    public String getFamilyIdFromClaims(Claims claims) {
+        Object value = claims.get(CLAIM_FAMILY_ID);
+        return value == null ? null : value.toString();
     }
 
     /**
