@@ -14,6 +14,4 @@ public interface UserMongoRepository extends MongoRepository<UserEntity, String>
     Optional<UserEntity> findByOauthUserId(String oauthUserId);
 
     Boolean existsByOauthUserId(String oauthUserId);
-
-    Optional<UserEntity> findByTempUUID(String tempUUID);
 }

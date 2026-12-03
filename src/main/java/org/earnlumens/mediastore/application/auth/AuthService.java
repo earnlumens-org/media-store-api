@@ -126,20 +126,13 @@ public class AuthService {
     }
 
     public Optional<User> findUserByTempUUID(String tempUUID) {
-        Optional<User> optionalUser = userService.findByTempUUID(tempUUID);
-        if (optionalUser.isPresent()) {
-            User user = optionalUser.get();
-
-            // Validar expiración (2 minutos)
-            if (isExpired(user.getTempUUIDCreatedAt())) {
-                invalidateTempUUID(user);
-                return Optional.empty();
-            }
-
-            invalidateTempUUID(user);
-            return Optional.of(user);
-        }
-        return Optional.empty();
+        Optional<User> consumed = userService.consumeTempUUID(tempUUID, Instant.now().minus(TEMP_UUID_TTL));
+        // The repository returns the pre-update document; mirror the persisted state so a later save() can't resurrect the UUID.
+        consumed.ifPresent(user -> {
+            user.setTempUUID(null);
+            user.setTempUUIDCreatedAt(null);
+        });
+        return consumed;
     }
 
     /**
@@ -156,19 +149,6 @@ public class AuthService {
         user.setBanExpiresAt(null);
         user.setBlockedAt(null);
         user.setBlockedByRequestId(null);
-        userService.save(user);
-    }
-
-    private boolean isExpired(Instant createdAt) {
-        if (createdAt == null) {
-            return true; // Sin fecha = expirado por seguridad
-        }
-        return Instant.now().isAfter(createdAt.plus(TEMP_UUID_TTL));
-    }
-
-    private void invalidateTempUUID(User user) {
-        user.setTempUUID(null);
-        user.setTempUUIDCreatedAt(null);
         userService.save(user);
     }
 }

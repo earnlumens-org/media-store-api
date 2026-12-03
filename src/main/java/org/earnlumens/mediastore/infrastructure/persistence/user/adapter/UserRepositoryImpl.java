@@ -5,20 +5,31 @@ import org.earnlumens.mediastore.domain.user.repository.UserRepository;
 import org.earnlumens.mediastore.infrastructure.persistence.user.entity.UserEntity;
 import org.earnlumens.mediastore.infrastructure.persistence.user.mapper.UserMapper;
 import org.earnlumens.mediastore.infrastructure.persistence.user.repository.UserMongoRepository;
+import org.springframework.data.mongodb.core.FindAndModifyOptions;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.stereotype.Repository;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
 @Repository
 public class UserRepositoryImpl implements UserRepository {
 
+    private static final FindAndModifyOptions RETURN_PREVIOUS = FindAndModifyOptions.options().returnNew(false);
+
     private final UserMongoRepository userMongoRepository;
     private final UserMapper userMapper;
+    private final MongoTemplate mongoTemplate;
 
-    public UserRepositoryImpl(UserMongoRepository userMongoRepository, UserMapper userMapper) {
+    public UserRepositoryImpl(UserMongoRepository userMongoRepository, UserMapper userMapper,
+                              MongoTemplate mongoTemplate) {
         this.userMongoRepository = userMongoRepository;
         this.userMapper = userMapper;
+        this.mongoTemplate = mongoTemplate;
     }
 
     @Override
@@ -59,8 +70,11 @@ public class UserRepositoryImpl implements UserRepository {
     }
 
     @Override
-    public Optional<User> findByTempUUID(String tempUUID) {
-        return userMongoRepository.findByTempUUID(tempUUID)
+    public Optional<User> consumeTempUUID(String tempUUID, Instant issuedNotBefore) {
+        Query query = Query.query(Criteria.where("tempUUID").is(tempUUID)
+                .and("tempUUIDCreatedAt").gte(issuedNotBefore));
+        Update update = new Update().unset("tempUUID").unset("tempUUIDCreatedAt");
+        return Optional.ofNullable(mongoTemplate.findAndModify(query, update, RETURN_PREVIOUS, UserEntity.class))
                 .map(userMapper::toModel);
     }
 }

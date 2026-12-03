@@ -4,6 +4,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import org.springframework.data.annotation.CreatedDate;
 import org.springframework.data.annotation.Id;
+import org.springframework.data.mongodb.core.index.Indexed;
 import org.springframework.data.mongodb.core.mapping.Document;
 
 import java.time.Instant;
@@ -66,6 +67,8 @@ public class UserEntity {
 
     private LocalDateTime lastStrikeAt;
 
+    // Proposed, NOT yet created in Atlas (auto-index-creation is disabled) — see SECURITY-TODO.md §5.
+    @Indexed(name = "idx_user_temp_uuid", unique = true, partialFilter = "{ 'tempUUID': { '$type': 'string' } }")
     @Size(max = 50)
     private String tempUUID;
 

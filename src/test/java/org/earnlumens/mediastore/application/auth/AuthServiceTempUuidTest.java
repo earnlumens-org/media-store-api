@@ -8,6 +8,7 @@ import org.earnlumens.mediastore.infrastructure.tenant.TenantContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.core.user.OAuth2User;
 
@@ -108,8 +109,8 @@ class AuthServiceTempUuidTest {
     }
 
     @Test
-    void findUserByTempUUID_whenMissing_returnsEmptyAndDoesNotSave() {
-        when(userService.findByTempUUID("uuid")).thenReturn(Optional.empty());
+    void findUserByTempUUID_whenNotConsumable_returnsEmptyAndDoesNotSave() {
+        when(userService.consumeTempUUID(eq("uuid"), any(Instant.class))).thenReturn(Optional.empty());
 
         Optional<User> result = authService.findUserByTempUUID("uuid");
 
@@ -118,57 +119,26 @@ class AuthServiceTempUuidTest {
     }
 
     @Test
-    void findUserByTempUUID_whenValid_notExpired_returnsUserAndInvalidatesTempUuid() {
-        User user = new User();
-        user.setId("u1");
-        user.setTempUUID("uuid");
-        user.setTempUUIDCreatedAt(Instant.now().minusSeconds(30));
+    void findUserByTempUUID_consumesAtomicallyWithTwoMinuteCutoff_andReturnsUserWithTempFieldsCleared() {
+        User previous = new User();
+        previous.setId("u1");
+        previous.setTempUUID("uuid");
+        previous.setTempUUIDCreatedAt(Instant.now().minusSeconds(30));
+        when(userService.consumeTempUUID(eq("uuid"), any(Instant.class))).thenReturn(Optional.of(previous));
 
-        when(userService.findByTempUUID("uuid")).thenReturn(Optional.of(user));
-        when(userService.save(any(User.class))).thenAnswer(inv -> inv.getArgument(0));
-
+        Instant before = Instant.now();
         Optional<User> result = authService.findUserByTempUUID("uuid");
+        Instant after = Instant.now();
 
         assertTrue(result.isPresent());
         assertEquals("u1", result.get().getId());
-        assertNull(user.getTempUUID());
-        assertNull(user.getTempUUIDCreatedAt());
-        verify(userService, times(1)).save(user);
-    }
+        assertNull(result.get().getTempUUID());
+        assertNull(result.get().getTempUUIDCreatedAt());
 
-    @Test
-    void findUserByTempUUID_whenExpired_invalidatesAndReturnsEmpty() {
-        User user = new User();
-        user.setId("u1");
-        user.setTempUUID("uuid");
-        user.setTempUUIDCreatedAt(Instant.now().minus(Duration.ofMinutes(3)));
-
-        when(userService.findByTempUUID("uuid")).thenReturn(Optional.of(user));
-        when(userService.save(any(User.class))).thenAnswer(inv -> inv.getArgument(0));
-
-        Optional<User> result = authService.findUserByTempUUID("uuid");
-
-        assertTrue(result.isEmpty());
-        assertNull(user.getTempUUID());
-        assertNull(user.getTempUUIDCreatedAt());
-        verify(userService, times(1)).save(user);
-    }
-
-    @Test
-    void findUserByTempUUID_whenCreatedAtMissing_treatsAsExpired_invalidatesAndReturnsEmpty() {
-        User user = new User();
-        user.setId("u1");
-        user.setTempUUID("uuid");
-        user.setTempUUIDCreatedAt(null);
-
-        when(userService.findByTempUUID("uuid")).thenReturn(Optional.of(user));
-        when(userService.save(any(User.class))).thenAnswer(inv -> inv.getArgument(0));
-
-        Optional<User> result = authService.findUserByTempUUID("uuid");
-
-        assertTrue(result.isEmpty());
-        assertNull(user.getTempUUID());
-        assertNull(user.getTempUUIDCreatedAt());
-        verify(userService, times(1)).save(user);
+        ArgumentCaptor<Instant> cutoff = ArgumentCaptor.forClass(Instant.class);
+        verify(userService).consumeTempUUID(eq("uuid"), cutoff.capture());
+        assertFalse(cutoff.getValue().isBefore(before.minus(Duration.ofMinutes(2))));
+        assertFalse(cutoff.getValue().isAfter(after.minus(Duration.ofMinutes(2))));
+        verify(userService, never()).save(any());
     }
 }

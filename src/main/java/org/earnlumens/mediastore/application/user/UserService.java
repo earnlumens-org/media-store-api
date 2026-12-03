@@ -5,6 +5,7 @@ import org.earnlumens.mediastore.domain.user.model.User;
 import org.earnlumens.mediastore.domain.user.repository.UserRepository;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -37,8 +38,8 @@ public class UserService {
         return userRepository.save(user);
     }
 
-    public Optional<User> findByTempUUID(String tempUUID) {
-        return userRepository.findByTempUUID(tempUUID);
+    public Optional<User> consumeTempUUID(String tempUUID, Instant issuedNotBefore) {
+        return userRepository.consumeTempUUID(tempUUID, issuedNotBefore);
     }
 
     /**
