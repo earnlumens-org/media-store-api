@@ -20,9 +20,12 @@ public class MediaEntitlementService {
 
     private static final Logger logger = LoggerFactory.getLogger(MediaEntitlementService.class);
 
-    /** Outcome of a CDN entitlement check: the decision plus, when allowed, the asset to serve. */
-    public record Check(AccessDecision decision, Optional<MediaEntitlementResponse> response) {
-        static Check denied(AccessDecision decision) { return new Check(decision, Optional.empty()); }
+    /** Outcome of a CDN entitlement check: the decision plus, when allowed, the asset to serve and entry duration. */
+    public record Check(AccessDecision decision, Optional<MediaEntitlementResponse> response, Integer durationSec) {
+        public Check(AccessDecision decision, Optional<MediaEntitlementResponse> response) {
+            this(decision, response, null);
+        }
+        static Check denied(AccessDecision decision) { return new Check(decision, Optional.empty(), null); }
     }
 
     private final EntryRepository entryRepository;
@@ -79,7 +82,11 @@ public class MediaEntitlementService {
         EntryVersion purchased = result.entitled()
                 ? ContentVersionService.purchasedVersion(entry, result.rightStart()) : null;
         Optional<MediaEntitlementResponse> response = buildAssetResponse(tenantId, entry, purchased);
-        return new Check(response.isPresent() ? AccessDecision.ALLOWED : AccessDecision.DENIED_HIDDEN, response);
+        return new Check(
+                response.isPresent() ? AccessDecision.ALLOWED : AccessDecision.DENIED_HIDDEN,
+                response,
+                entry.getDurationSec()
+        );
     }
 
     private Optional<MediaEntitlementResponse> buildAssetResponse(String tenantId, Entry entry, EntryVersion purchased) {

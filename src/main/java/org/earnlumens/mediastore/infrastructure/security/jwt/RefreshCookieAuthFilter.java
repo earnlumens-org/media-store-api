@@ -53,12 +53,21 @@ public class RefreshCookieAuthFilter extends OncePerRequestFilter {
     private String cookieName;
 
     /**
-     * Only activate for media-entitlement paths; all other requests
-     * continue to use the Bearer-token {@link AuthTokenFilter}.
+     * Only activate for media-entitlement paths and stream-token paths (when
+     * no Bearer header is supplied); all other requests continue to use the
+     * Bearer-token {@link AuthTokenFilter}.
      */
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !request.getRequestURI().startsWith("/api/media/entitlements/");
+        String uri = request.getRequestURI();
+        if (uri.startsWith("/api/media/entitlements/")) {
+            return false;
+        }
+        if (uri.startsWith("/api/media/stream-tokens/")) {
+            String headerAuth = request.getHeader("Authorization");
+            return headerAuth != null && headerAuth.startsWith("Bearer ");
+        }
+        return true;
     }
 
     @Override

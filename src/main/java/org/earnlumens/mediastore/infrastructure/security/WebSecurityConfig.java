@@ -102,6 +102,7 @@ public class WebSecurityConfig {
                                 "/api/user/by-username/**",
                                 "/api/user/exists/**",
                                 "/api/media/entitlements/**",
+                                "/api/media/stream-tokens/**",
                                 "/oauth2/authorization/**",
                                 "/login/oauth2/**",
                                 "/error"
