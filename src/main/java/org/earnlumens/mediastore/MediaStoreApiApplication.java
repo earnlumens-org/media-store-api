@@ -17,9 +17,15 @@ public class MediaStoreApiApplication {
 		SpringApplication.run(MediaStoreApiApplication.class, args);
 	}
 
+	/**
+	 * Background schedulers ({@code @Scheduled}) are on unless
+	 * {@code mediastore.scheduling.enabled} is explicitly set to something other
+	 * than {@code true}. Production does not define the property; the test
+	 * profile sets it to {@code false} so context tests start no background work.
+	 */
 	@Configuration(proxyBeanMethods = false)
 	@EnableScheduling
-	@ConditionalOnProperty(name = "spring.task.scheduling.enabled", havingValue = "true", matchIfMissing = true)
+	@ConditionalOnProperty(name = "mediastore.scheduling.enabled", havingValue = "true", matchIfMissing = true)
 	static class SchedulingConfig {
 	}
 
