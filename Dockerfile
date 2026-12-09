@@ -10,6 +10,10 @@ COPY gradle gradle
 # Copy source code
 COPY src src
 
+# Documentation read by the test suite (EnumDocumentationParityTest checks
+# docs/DATA-MODEL.md against the code). Build stage only; never reaches the runtime image.
+COPY docs docs
+
 # Grant execution rights to gradlew, enforce the test suite gate, and build the JAR
 RUN chmod +x gradlew && ./gradlew test bootJar --no-daemon
 
