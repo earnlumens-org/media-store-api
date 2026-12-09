@@ -10,8 +10,8 @@ COPY gradle gradle
 # Copy source code
 COPY src src
 
-# Grant execution rights to gradlew and build the JAR
-RUN chmod +x gradlew && ./gradlew bootJar -x test
+# Grant execution rights to gradlew, enforce the test suite gate, and build the JAR
+RUN chmod +x gradlew && ./gradlew test bootJar --no-daemon
 
 # Stage 2: Create the runtime image
 FROM eclipse-temurin:21.0.13.1_2-jre-jammy
