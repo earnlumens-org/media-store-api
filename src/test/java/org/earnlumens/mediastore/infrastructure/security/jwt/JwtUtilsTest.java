@@ -19,9 +19,12 @@ class JwtUtilsTest {
         jwtUtils = new JwtUtils();
         // 32+ bytes (HS256 requirement in JwtUtils.key())
         ReflectionTestUtils.setField(jwtUtils, "jwtSecret", "0123456789abcdef0123456789abcdef");
-        // Defaults for tests; individual tests may override
-        ReflectionTestUtils.setField(jwtUtils, "jwtExpirationMs", 1_000);
-        ReflectionTestUtils.setField(jwtUtils, "jwtRefreshExpirationMs", 2_000);
+        // Defaults for tests; individual tests may override.
+        // Lifetimes are tens of seconds on purpose: a JWT stores exp in whole seconds, so a
+        // token issued late in a second with a 1 s lifetime can already be expired when the
+        // next line parses it. No test here waits for a token to expire.
+        ReflectionTestUtils.setField(jwtUtils, "jwtExpirationMs", 60_000);
+        ReflectionTestUtils.setField(jwtUtils, "jwtRefreshExpirationMs", 120_000);
     }
 
     @Test
@@ -59,7 +62,7 @@ class JwtUtilsTest {
 
         long deltaMs = exp.getTime() - iat.getTime();
         // Allow jitter due to system clock granularity and execution time
-        assertTrue(deltaMs >= 900 && deltaMs <= 2_500, "expiration delta out of expected range: " + deltaMs);
+        assertTrue(deltaMs >= 59_900 && deltaMs <= 61_500, "expiration delta out of expected range: " + deltaMs);
     }
 
     @Test
@@ -254,11 +257,11 @@ class JwtUtilsTest {
 
         // access token uses jwtExpirationMs
         long accessDeltaMs = accessClaims.getExpiration().getTime() - accessClaims.getIssuedAt().getTime();
-        assertTrue(accessDeltaMs >= 900 && accessDeltaMs <= 2_500);
+        assertTrue(accessDeltaMs >= 59_900 && accessDeltaMs <= 61_500, "access expiration delta out of expected range: " + accessDeltaMs);
 
         // refresh token uses jwtRefreshExpirationMs
         long refreshDeltaMs = refreshClaims.getExpiration().getTime() - refreshClaims.getIssuedAt().getTime();
-        assertTrue(refreshDeltaMs >= 1_500 && refreshDeltaMs <= 3_500);
+        assertTrue(refreshDeltaMs >= 119_500 && refreshDeltaMs <= 121_500, "refresh expiration delta out of expected range: " + refreshDeltaMs);
     }
 
     // --- Token-type confusion guard (isAccessTokenShaped) ---
