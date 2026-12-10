@@ -10,8 +10,12 @@ COPY gradle gradle
 # Copy source code
 COPY src src
 
-# Grant execution rights to gradlew and build the JAR
-RUN chmod +x gradlew && ./gradlew bootJar -x test
+# Documentation read by the test suite (EnumDocumentationParityTest checks
+# docs/DATA-MODEL.md against the code). Build stage only; never reaches the runtime image.
+COPY docs docs
+
+# Grant execution rights to gradlew, enforce the test suite gate, and build the JAR
+RUN chmod +x gradlew && ./gradlew test bootJar --no-daemon
 
 # Stage 2: Create the runtime image
 FROM eclipse-temurin:21.0.13.1_2-jre-jammy

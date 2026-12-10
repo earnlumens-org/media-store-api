@@ -1,0 +1,21 @@
+# Allowlist: the build context holds only what the Dockerfile copies.
+# Everything else (.git, build output, IDE files, .env, infra/, loadtest/) stays out.
+*
+!build.gradle
+!settings.gradle
+!gradlew
+!gradle
+!src
+!docs
+
+# Local, git-ignored configuration that can live under the allowlisted paths
+# (mirrors "Secrets and Local Config" in .gitignore). It must never reach an image.
+**/application-dev.properties
+**/application-local.properties
+**/application-prod.properties
+**/application-*.yml
+!**/application-test.yml
+**/secrets.properties
+**/.env
+**/.DS_Store
+docs/SECTION-ARCHITECTURE.md
