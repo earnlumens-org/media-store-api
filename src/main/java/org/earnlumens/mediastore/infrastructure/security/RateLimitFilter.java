@@ -15,6 +15,8 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
@@ -36,6 +38,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *   <li><b>UPLOAD</b> – /api/uploads/**:      30/min  (presigned URL spam)</li>
  *   <li><b>WAITLIST</b> – /api/waitlist/**:   10/min  (spam protection)</li>
  *   <li><b>INTERNAL</b> – /api/internal/**:  300/min  (worker callbacks)</li>
+ *   <li><b>STREAM_TOKEN</b> – /api/media/stream-tokens/**: 30/min (remote-playback tokens)</li>
+ *   <li><b>EDGE_PROBE</b> – moderation probe of the CDN worker: 300/min (see below)</li>
  *   <li><b>SEARCH</b> – /public/search/**:    40/min  (search + autocomplete)</li>
  *   <li><b>PUBLIC</b> – /public/**:          200/min  (feed browsing)</li>
  *   <li><b>DEFAULT</b> – everything else:    120/min  (general API)</li>
@@ -43,6 +47,13 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>IP is extracted Cloudflare-aware: CF-Connecting-IP → X-Forwarded-For → remoteAddr.
  * Expired windows are cleaned up lazily every 2 minutes.
+ *
+ * <p><b>EDGE_PROBE.</b> The CDN worker asks {@code /api/media/entitlements/{id}}
+ * anonymously to learn whether an entry is under a moderation block, and it
+ * serves nothing while it has no answer. That probe arrives with the viewer's
+ * IP, so in the DEFAULT tier a viewer's own API traffic could starve it. A
+ * request is metered in this tier only when it carries the probe marker
+ * <i>and</i> the edge secret; the marker alone changes nothing.
  *
  * <p><b>Horizontal scaling (Phase 3, task 3.1 — P0-5):</b> the AUTH tier is
  * enforced through a {@link DistributedCounter} shared by every instance, so
@@ -66,6 +77,8 @@ public class RateLimitFilter extends OncePerRequestFilter {
         UPLOAD(30),
         WAITLIST(10),
         INTERNAL(300),
+        STREAM_TOKEN(30),
+        EDGE_PROBE(300),
         SEARCH(40),
         PUBLIC_API(200),
         DEFAULT(120);
@@ -92,6 +105,15 @@ public class RateLimitFilter extends OncePerRequestFilter {
     /** Cross-instance counter backing the fail-closed AUTH tier. */
     private final DistributedCounter distributedCounter;
 
+    /** Header and value the CDN worker sets on its moderation probe. */
+    static final String EDGE_PROBE_HEADER = "X-Edge-Probe";
+    static final String EDGE_PROBE_STREAM_GATE = "stream-gate";
+    private static final String ENTITLEMENTS_PATH = "/api/media/entitlements/";
+    private static final String STREAM_TOKENS_PATH = "/api/media/stream-tokens/";
+
+    /** Edge→origin secret; empty when not configured, and then no request is a probe. */
+    private final byte[] edgeAuthSecret;
+
     /**
      * CORS allow-list for 429 responses. Loaded from the same config as
      * {@link WebSecurityConfig#corsConfigurationSource()} so the two stay in
@@ -102,9 +124,12 @@ public class RateLimitFilter extends OncePerRequestFilter {
     public RateLimitFilter(
             @Value("${mediastore.frontend.uri:}") String frontendUri,
             @Value("${mediastore.cors.allowed-origins:}") String allowedOriginsConfig,
+            @Value("${mediastore.sec.edgeAuthSecret:}") String edgeAuthSecret,
             DistributedCounter distributedCounter
     ) {
         this.distributedCounter = distributedCounter;
+        this.edgeAuthSecret = edgeAuthSecret == null
+                ? new byte[0] : edgeAuthSecret.trim().getBytes(StandardCharsets.UTF_8);
         Set<String> origins = new HashSet<>();
         if (allowedOriginsConfig != null && !allowedOriginsConfig.isBlank()) {
             Arrays.stream(allowedOriginsConfig.split(","))
@@ -135,7 +160,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
         }
 
         String ip = resolveClientIp(request);
-        Tier tier = classifyRequest(path);
+        Tier tier = isEdgeModerationProbe(request, path) ? Tier.EDGE_PROBE : classifyRequest(path);
         long minute = System.currentTimeMillis() / 60_000;
 
         long count;
@@ -202,9 +227,22 @@ public class RateLimitFilter extends OncePerRequestFilter {
         if (path.startsWith("/api/uploads/"))    return Tier.UPLOAD;
         if (path.startsWith("/api/waitlist/"))   return Tier.WAITLIST;
         if (path.startsWith("/api/internal/"))   return Tier.INTERNAL;
+        if (path.startsWith(STREAM_TOKENS_PATH)) return Tier.STREAM_TOKEN;
         if (path.startsWith("/public/search"))   return Tier.SEARCH;
         if (path.startsWith("/public/"))         return Tier.PUBLIC_API;
         return Tier.DEFAULT;
+    }
+
+    private boolean isEdgeModerationProbe(HttpServletRequest request, String path) {
+        if (edgeAuthSecret.length == 0 || !path.startsWith(ENTITLEMENTS_PATH)) {
+            return false;
+        }
+        if (!EDGE_PROBE_STREAM_GATE.equals(request.getHeader(EDGE_PROBE_HEADER))) {
+            return false;
+        }
+        String provided = request.getHeader(EdgeAuthFilter.EDGE_AUTH_HEADER);
+        return provided != null
+                && MessageDigest.isEqual(edgeAuthSecret, provided.getBytes(StandardCharsets.UTF_8));
     }
 
     // ── Lazy cleanup ──────────────────────────────────────────────
