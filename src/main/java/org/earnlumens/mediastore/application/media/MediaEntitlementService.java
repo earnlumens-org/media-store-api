@@ -28,6 +28,26 @@ public class MediaEntitlementService {
         static Check denied(AccessDecision decision) { return new Check(decision, Optional.empty(), null); }
     }
 
+    /**
+     * Outcome of a remote-playback check. {@code decision} is the web access
+     * decision; {@code basis} is present only when a remote-playback token may
+     * be granted, and then {@code response} carries the asset to sign.
+     */
+    public record RemoteCheck(AccessDecision decision,
+                              Optional<StreamAccessBasis> basis,
+                              Optional<MediaEntitlementResponse> response) {
+        static RemoteCheck denied(AccessDecision decision) {
+            return new RemoteCheck(decision, Optional.empty(), Optional.empty());
+        }
+        /** The viewer may open the entry on the web, but not send it to a receiver. */
+        static RemoteCheck webOnly() {
+            return new RemoteCheck(AccessDecision.ALLOWED, Optional.empty(), Optional.empty());
+        }
+        public boolean granted() {
+            return basis.isPresent() && response.isPresent();
+        }
+    }
+
     private final EntryRepository entryRepository;
     private final AssetRepository assetRepository;
     private final ContentAccessPolicy accessPolicy;
@@ -87,6 +107,39 @@ public class MediaEntitlementService {
                 response,
                 entry.getDurationSec()
         );
+    }
+
+    /**
+     * Whether a remote-playback token may be issued for this viewer and entry,
+     * and on which basis ({@link RemotePlaybackRule}). Evaluated on every
+     * request, so a renewal is refused once its case no longer holds.
+     */
+    public RemoteCheck checkRemotePlayback(String tenantId, String userId, String entryId) {
+        Optional<Entry> optEntry = entryRepository.findByTenantIdAndId(tenantId, entryId);
+        if (optEntry.isEmpty()) {
+            return RemoteCheck.denied(AccessDecision.DENIED_HIDDEN);
+        }
+
+        Entry entry = optEntry.get();
+        ContentAccessPolicy.Result result = accessPolicy.evaluate(tenantId, entry, userId);
+        if (!result.allowed()) {
+            return RemoteCheck.denied(result.decision());
+        }
+
+        Optional<StreamAccessBasis> basis = RemotePlaybackRule.basisFor(entry, result);
+        if (basis.isEmpty()) {
+            logger.debug("Remote playback refused: tenantId={}, userId={}, entryId={}, type={}, status={}",
+                    tenantId, userId, entryId, entry.getType(), entry.getStatus());
+            return RemoteCheck.webOnly();
+        }
+
+        EntryVersion purchased = result.entitled()
+                ? ContentVersionService.purchasedVersion(entry, result.rightStart()) : null;
+        Optional<MediaEntitlementResponse> response = buildAssetResponse(tenantId, entry, purchased);
+        if (response.isEmpty()) {
+            return RemoteCheck.denied(AccessDecision.DENIED_HIDDEN);
+        }
+        return new RemoteCheck(AccessDecision.ALLOWED, basis, response);
     }
 
     private Optional<MediaEntitlementResponse> buildAssetResponse(String tenantId, Entry entry, EntryVersion purchased) {

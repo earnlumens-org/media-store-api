@@ -7,6 +7,8 @@ import jakarta.servlet.http.Cookie;
 import org.earnlumens.mediastore.application.auth.RefreshTokenRotationService;
 import org.earnlumens.mediastore.application.media.AccessDecision;
 import org.earnlumens.mediastore.application.media.MediaEntitlementService;
+import org.earnlumens.mediastore.application.media.MediaEntitlementService.RemoteCheck;
+import org.earnlumens.mediastore.application.media.StreamAccessBasis;
 import org.earnlumens.mediastore.application.media.StreamTokenService;
 import org.earnlumens.mediastore.domain.media.dto.response.MediaEntitlementResponse;
 import org.earnlumens.mediastore.infrastructure.security.jwt.AuthTokenFilter;
@@ -75,14 +77,20 @@ class MediaStreamTokenControllerTest {
         streamTokenService = new StreamTokenService(
                 prodEnv,
                 new String(rawHmacBytes, StandardCharsets.US_ASCII),
-                14_400L,
-                43_200L,
+                "k1",
+                7_200L,
                 Clock.fixed(FIXED_NOW, ZoneOffset.UTC)
         );
         streamTokenService.validateConfiguration();
 
+        mockMvc = buildMockMvc(true);
+
+        when(tenantResolver.resolve(any())).thenReturn(TENANT_ID);
+    }
+
+    private MockMvc buildMockMvc(boolean issuanceEnabled) {
         MediaStreamTokenController controller = new MediaStreamTokenController(
-                tenantResolver, mediaEntitlementService, streamTokenService);
+                tenantResolver, mediaEntitlementService, streamTokenService, issuanceEnabled);
 
         RefreshCookieAuthFilter cookieFilter = new RefreshCookieAuthFilter();
         ReflectionTestUtils.setField(cookieFilter, "jwtUtils", jwtUtils);
@@ -94,11 +102,22 @@ class MediaStreamTokenControllerTest {
         AuthTokenFilter bearerFilter = new AuthTokenFilter();
         ReflectionTestUtils.setField(bearerFilter, "jwtUtils", jwtUtils);
 
-        mockMvc = MockMvcBuilders.standaloneSetup(controller)
+        return MockMvcBuilders.standaloneSetup(controller)
                 .addFilters(cookieFilter, bearerFilter)
                 .build();
+    }
 
-        when(tenantResolver.resolve(any())).thenReturn(TENANT_ID);
+    private static RemoteCheck granted(StreamAccessBasis basis, MediaEntitlementResponse asset) {
+        return new RemoteCheck(AccessDecision.ALLOWED, Optional.of(basis), Optional.of(asset));
+    }
+
+    private static RemoteCheck denied(AccessDecision decision) {
+        return new RemoteCheck(decision, Optional.empty(), Optional.empty());
+    }
+
+    /** Web access stands, remote playback does not (a draft for its author, a resource, …). */
+    private static RemoteCheck webOnly() {
+        return new RemoteCheck(AccessDecision.ALLOWED, Optional.empty(), Optional.empty());
     }
 
     @AfterEach
@@ -131,8 +150,8 @@ class MediaStreamTokenControllerTest {
                 "video.mp4",
                 "public/media/" + ENTRY_ID + "/hls"
         );
-        when(mediaEntitlementService.check(TENANT_ID, null, ENTRY_ID))
-                .thenReturn(new MediaEntitlementService.Check(AccessDecision.ALLOWED, Optional.of(ent), 7200));
+        when(mediaEntitlementService.checkRemotePlayback(TENANT_ID, null, ENTRY_ID))
+                .thenReturn(granted(StreamAccessBasis.PUBLIC, ent));
 
         MvcResult mvcResult = mockMvc.perform(post("/api/media/stream-tokens/{entryId}", ENTRY_ID)
                         .with(req -> {
@@ -143,21 +162,26 @@ class MediaStreamTokenControllerTest {
                 .andExpect(header().string("Cache-Control", "private, no-store"))
                 .andExpect(jsonPath("$.hlsReady").value(true))
                 .andExpect(jsonPath("$.contentType").value("video/mp4"))
-                .andExpect(jsonPath("$.expiresAt").value(FIXED_NOW.getEpochSecond() + 18_000L))
+                .andExpect(jsonPath("$.expiresAt").value(FIXED_NOW.getEpochSecond() + 7_200L))
                 .andReturn();
 
         String body = mvcResult.getResponse().getContentAsString();
         String token = com.jayway.jsonpath.JsonPath.read(body, "$.token");
+        assertTrue(token.startsWith("v2."));
         var payload = streamTokenService.verifyToken(token, ENTRY_ID, "750.earnlumens.org").orElseThrow();
         assertEquals("750", payload.tid());
         assertEquals("750.earnlumens.org", payload.h());
         assertEquals("public/media/" + ENTRY_ID + "/hls", payload.hls());
+        assertEquals("pub", payload.ab());
+        assertEquals("k1", payload.kid());
+        assertEquals(FIXED_NOW.getEpochSecond(), payload.iat());
+        assertEquals(FIXED_NOW.getEpochSecond() + 7_200L, payload.exp());
     }
 
     @Test
     void paidContent_anonymousVisitor_returns403DeniedLocked() throws Exception {
-        when(mediaEntitlementService.check(TENANT_ID, null, ENTRY_ID))
-                .thenReturn(new MediaEntitlementService.Check(AccessDecision.DENIED_LOCKED, Optional.empty()));
+        when(mediaEntitlementService.checkRemotePlayback(TENANT_ID, null, ENTRY_ID))
+                .thenReturn(denied(AccessDecision.DENIED_LOCKED));
 
         mockMvc.perform(post("/api/media/stream-tokens/{entryId}", ENTRY_ID)
                         .with(req -> {
@@ -181,8 +205,8 @@ class MediaStreamTokenControllerTest {
                 "v1.mp4",
                 "public/media/" + ENTRY_ID + "/hls-v1"
         );
-        when(mediaEntitlementService.check(TENANT_ID, USER_ID, ENTRY_ID))
-                .thenReturn(new MediaEntitlementService.Check(AccessDecision.ALLOWED, Optional.of(v1Pinned), 900));
+        when(mediaEntitlementService.checkRemotePlayback(TENANT_ID, USER_ID, ENTRY_ID))
+                .thenReturn(granted(StreamAccessBasis.ENTITLEMENT, v1Pinned));
 
         MvcResult mvcResult = mockMvc.perform(post("/api/media/stream-tokens/{entryId}", ENTRY_ID)
                         .header("Authorization", "Bearer " + bearer)
@@ -202,6 +226,7 @@ class MediaStreamTokenControllerTest {
         var payload = streamTokenService.verifyToken(token, ENTRY_ID, "750.earnlumens.org").orElseThrow();
         assertEquals("private/media/" + ENTRY_ID + "/full/v1.mp4", payload.r2());
         assertEquals("public/media/" + ENTRY_ID + "/hls-v1", payload.hls());
+        assertEquals("ent", payload.ab());
     }
 
     @Test
@@ -220,10 +245,10 @@ class MediaStreamTokenControllerTest {
                 "track.mp3",
                 null
         );
-        when(mediaEntitlementService.check(TENANT_ID, USER_ID, ENTRY_ID))
-                .thenReturn(new MediaEntitlementService.Check(AccessDecision.ALLOWED, Optional.of(audioEnt), 240));
+        when(mediaEntitlementService.checkRemotePlayback(TENANT_ID, USER_ID, ENTRY_ID))
+                .thenReturn(granted(StreamAccessBasis.ARCHIVED_PURCHASE, audioEnt));
 
-        mockMvc.perform(post("/api/media/stream-tokens/{entryId}", ENTRY_ID)
+        MvcResult mvcResult = mockMvc.perform(post("/api/media/stream-tokens/{entryId}", ENTRY_ID)
                         .cookie(new Cookie(COOKIE_NAME, refreshCookieJwt))
                         .with(req -> {
                             req.setServerName("750.earnlumens.org");
@@ -231,14 +256,73 @@ class MediaStreamTokenControllerTest {
                         }))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.hlsReady").value(false))
-                .andExpect(jsonPath("$.contentType").value("audio/mpeg"));
+                .andExpect(jsonPath("$.contentType").value("audio/mpeg"))
+                .andReturn();
+
+        // Purchased and archived afterwards: the token says so, for the worker
+        String token = com.jayway.jsonpath.JsonPath.read(mvcResult.getResponse().getContentAsString(), "$.token");
+        assertEquals("arc",
+                streamTokenService.verifyToken(token, ENTRY_ID, "750.earnlumens.org").orElseThrow().ab());
+    }
+
+    @Test
+    void entryTheViewerMayOpenOnTheWebButNotCast_returns403RemotePlaybackUnavailable() throws Exception {
+        String bearer = mintBearerAccessToken(USER_ID);
+        when(mediaEntitlementService.checkRemotePlayback(TENANT_ID, USER_ID, ENTRY_ID)).thenReturn(webOnly());
+
+        mockMvc.perform(post("/api/media/stream-tokens/{entryId}", ENTRY_ID)
+                        .header("Authorization", "Bearer " + bearer)
+                        .with(req -> {
+                            req.setServerName("750.earnlumens.org");
+                            return req;
+                        }))
+                .andExpect(status().isForbidden())
+                .andExpect(header().string("Cache-Control", "private, no-store"))
+                .andExpect(jsonPath("$.reason").value("REMOTE_PLAYBACK_UNAVAILABLE"))
+                .andExpect(jsonPath("$.token").doesNotExist());
+    }
+
+    @Test
+    void assetThatIsNotVideoOrAudio_isNeverSigned() throws Exception {
+        for (String contentType : new String[] {"image/svg+xml", "text/html", "application/pdf", "image/png", null}) {
+            MediaEntitlementResponse asset = new MediaEntitlementResponse(
+                    true, "private/media/" + ENTRY_ID + "/file", contentType, "inline", "file", null);
+            when(mediaEntitlementService.checkRemotePlayback(TENANT_ID, null, ENTRY_ID))
+                    .thenReturn(granted(StreamAccessBasis.PUBLIC, asset));
+
+            mockMvc.perform(post("/api/media/stream-tokens/{entryId}", ENTRY_ID)
+                            .with(req -> {
+                                req.setServerName("750.earnlumens.org");
+                                return req;
+                            }))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.reason").value("REMOTE_PLAYBACK_UNAVAILABLE"))
+                    .andExpect(jsonPath("$.token").doesNotExist());
+        }
+    }
+
+    @Test
+    void issuanceSwitchedOff_returns503_withoutEvaluatingAnything() throws Exception {
+        MockMvc switchedOff = buildMockMvc(false);
+
+        switchedOff.perform(post("/api/media/stream-tokens/{entryId}", ENTRY_ID)
+                        .with(req -> {
+                            req.setServerName("750.earnlumens.org");
+                            return req;
+                        }))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(header().string("Cache-Control", "private, no-store"))
+                .andExpect(jsonPath("$.reason").value("REMOTE_PLAYBACK_DISABLED"))
+                .andExpect(jsonPath("$.token").doesNotExist());
+
+        verifyNoInteractions(mediaEntitlementService);
     }
 
     @Test
     void moderationBlockedEntry_returns451DeniedBlocked_evenForBuyerOrAuthor() throws Exception {
         String bearer = mintBearerAccessToken(USER_ID);
-        when(mediaEntitlementService.check(TENANT_ID, USER_ID, ENTRY_ID))
-                .thenReturn(new MediaEntitlementService.Check(AccessDecision.DENIED_BLOCKED, Optional.empty()));
+        when(mediaEntitlementService.checkRemotePlayback(TENANT_ID, USER_ID, ENTRY_ID))
+                .thenReturn(denied(AccessDecision.DENIED_BLOCKED));
 
         mockMvc.perform(post("/api/media/stream-tokens/{entryId}", ENTRY_ID)
                         .header("Authorization", "Bearer " + bearer)
@@ -253,10 +337,10 @@ class MediaStreamTokenControllerTest {
     }
 
     @Test
-    void textOnlyResourceEntry_returns400BadRequest() throws Exception {
-        MediaEntitlementResponse textOnly = new MediaEntitlementResponse(true, null, null, null, null, null);
-        when(mediaEntitlementService.check(TENANT_ID, null, ENTRY_ID))
-                .thenReturn(new MediaEntitlementService.Check(AccessDecision.ALLOWED, Optional.of(textOnly), null));
+    void grantedEntryWithoutAnyMedia_returns400BadRequest() throws Exception {
+        MediaEntitlementResponse noMedia = new MediaEntitlementResponse(true, null, "video/mp4", null, null, null);
+        when(mediaEntitlementService.checkRemotePlayback(TENANT_ID, null, ENTRY_ID))
+                .thenReturn(granted(StreamAccessBasis.PUBLIC, noMedia));
 
         mockMvc.perform(post("/api/media/stream-tokens/{entryId}", ENTRY_ID)
                         .with(req -> {
@@ -283,8 +367,8 @@ class MediaStreamTokenControllerTest {
     void multiTenantIsolation_entryOfTenantARequestedOnTenantB_returns403() throws Exception {
         String bearer = mintBearerAccessToken(USER_ID);
         when(tenantResolver.resolve(any())).thenReturn("acme");
-        when(mediaEntitlementService.check("acme", USER_ID, ENTRY_ID))
-                .thenReturn(new MediaEntitlementService.Check(AccessDecision.DENIED_HIDDEN, Optional.empty()));
+        when(mediaEntitlementService.checkRemotePlayback("acme", USER_ID, ENTRY_ID))
+                .thenReturn(denied(AccessDecision.DENIED_HIDDEN));
 
         mockMvc.perform(post("/api/media/stream-tokens/{entryId}", ENTRY_ID)
                         .header("Authorization", "Bearer " + bearer)
@@ -295,7 +379,7 @@ class MediaStreamTokenControllerTest {
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.reason").value("DENIED_HIDDEN"));
 
-        verify(mediaEntitlementService).check(eq("acme"), eq(USER_ID), eq(ENTRY_ID));
-        verify(mediaEntitlementService, never()).check(eq(TENANT_ID), any(), any());
+        verify(mediaEntitlementService).checkRemotePlayback(eq("acme"), eq(USER_ID), eq(ENTRY_ID));
+        verify(mediaEntitlementService, never()).checkRemotePlayback(eq(TENANT_ID), any(), any());
     }
 }

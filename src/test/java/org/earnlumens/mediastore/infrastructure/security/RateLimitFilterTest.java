@@ -50,8 +50,15 @@ class RateLimitFilterTest {
     }
 
     private static RateLimitFilter newFilter(DistributedCounter counter) {
+        return newFilter(counter, EDGE_SECRET);
+    }
+
+    private static final String EDGE_SECRET = "edge-secret-for-tests";
+
+    private static RateLimitFilter newFilter(DistributedCounter counter, String edgeSecret) {
         return new RateLimitFilter("https://earnlumens.org",
                 "https://earnlumens.org,https://app-dev.earnlumens.org,http://localhost:3000",
+                edgeSecret,
                 counter);
     }
 
@@ -293,6 +300,122 @@ class RateLimitFilterTest {
             var res = new MockHttpServletResponse();
             filter.doFilter(request("/api/auth/session", ip), res, chain);
             assertNotEquals(429, res.getStatus());
+        }
+    }
+    @Nested
+    class RemotePlaybackTiers {
+
+        private static final String ENTITLEMENT_PATH = "/api/media/entitlements/a1b2c3d4e5f60718293a4b5c";
+        private static final String TOKEN_PATH = "/api/media/stream-tokens/a1b2c3d4e5f60718293a4b5c";
+
+        private MockHttpServletRequest probe(String ip, String edgeAuth) {
+            MockHttpServletRequest req = request(ENTITLEMENT_PATH, ip);
+            req.addHeader("X-Edge-Probe", "stream-gate");
+            if (edgeAuth != null) {
+                req.addHeader("X-Edge-Auth", edgeAuth);
+            }
+            return req;
+        }
+
+        private int exhaust(RateLimitFilter target, String path, String ip, int limit)
+                throws ServletException, IOException {
+            for (int i = 0; i < limit; i++) {
+                target.doFilter(request(path, ip), new MockHttpServletResponse(), chain);
+            }
+            var res = new MockHttpServletResponse();
+            target.doFilter(request(path, ip), res, chain);
+            return res.getStatus();
+        }
+
+        @Test
+        void streamTokens_haveTheirOwnLimitOf30() throws ServletException, IOException {
+            String ip = "30.0.0.1";
+            var first = new MockHttpServletResponse();
+            filter.doFilter(new MockHttpServletRequest("POST", TOKEN_PATH) {{ setRemoteAddr(ip); }}, first, chain);
+            assertEquals("30", first.getHeader("X-RateLimit-Limit"));
+            assertEquals("29", first.getHeader("X-RateLimit-Remaining"));
+
+            assertEquals(429, exhaust(filter, TOKEN_PATH, ip, 29));
+        }
+
+        @Test
+        void streamTokens_andGeneralApi_doNotShareABucket() throws ServletException, IOException {
+            String ip = "30.0.0.2";
+            assertEquals(429, exhaust(filter, TOKEN_PATH, ip, 30));
+
+            // The token bucket is spent; the general API of the same IP is not.
+            var general = new MockHttpServletResponse();
+            filter.doFilter(request("/api/user/me", ip), general, chain);
+            assertNotEquals(429, general.getStatus());
+            assertEquals("119", general.getHeader("X-RateLimit-Remaining"));
+        }
+
+        @Test
+        void moderationProbe_isNotStarvedByTheViewersOwnTraffic() throws ServletException, IOException {
+            String ip = "30.0.0.3";
+            assertEquals(429, exhaust(filter, "/api/user/me", ip, 120));
+
+            var res = new MockHttpServletResponse();
+            filter.doFilter(probe(ip, EDGE_SECRET), res, chain);
+            assertNotEquals(429, res.getStatus());
+            assertEquals("300", res.getHeader("X-RateLimit-Limit"));
+        }
+
+        @Test
+        void moderationProbe_doesNotSpendTheViewersBucket() throws ServletException, IOException {
+            String ip = "30.0.0.4";
+            for (int i = 0; i < 200; i++) {
+                filter.doFilter(probe(ip, EDGE_SECRET), new MockHttpServletResponse(), chain);
+            }
+            var general = new MockHttpServletResponse();
+            filter.doFilter(request("/api/user/me", ip), general, chain);
+            assertEquals("119", general.getHeader("X-RateLimit-Remaining"));
+        }
+
+        @Test
+        void probeMarker_withoutTheEdgeSecret_staysInTheGeneralBucket() throws ServletException, IOException {
+            String ip = "30.0.0.5";
+            assertEquals(429, exhaust(filter, "/api/user/me", ip, 120));
+
+            for (String edgeAuth : new String[] {null, "", "wrong-secret", EDGE_SECRET + "x"}) {
+                var res = new MockHttpServletResponse();
+                filter.doFilter(probe(ip, edgeAuth), res, chain);
+                assertEquals(429, res.getStatus(), "X-Edge-Auth=" + edgeAuth);
+            }
+        }
+
+        @Test
+        void edgeSecret_withoutTheProbeMarker_staysInTheGeneralBucket() throws ServletException, IOException {
+            String ip = "30.0.0.6";
+            assertEquals(429, exhaust(filter, "/api/user/me", ip, 120));
+
+            MockHttpServletRequest req = request(ENTITLEMENT_PATH, ip);
+            req.addHeader("X-Edge-Auth", EDGE_SECRET);
+            var res = new MockHttpServletResponse();
+            filter.doFilter(req, res, chain);
+            assertEquals(429, res.getStatus());
+        }
+
+        @Test
+        void probeMarker_onAnotherPath_changesNothing() throws ServletException, IOException {
+            String ip = "30.0.0.7";
+            MockHttpServletRequest req = request("/api/auth/session", ip);
+            req.addHeader("X-Edge-Probe", "stream-gate");
+            req.addHeader("X-Edge-Auth", EDGE_SECRET);
+            var res = new MockHttpServletResponse();
+            filter.doFilter(req, res, chain);
+            assertEquals("10", res.getHeader("X-RateLimit-Limit"));
+        }
+
+        @Test
+        void withNoEdgeSecretConfigured_noRequestIsAProbe() throws ServletException, IOException {
+            RateLimitFilter unconfigured = newFilter(counter, "");
+            String ip = "30.0.0.8";
+            assertEquals(429, exhaust(unconfigured, "/api/user/me", ip, 120));
+
+            var res = new MockHttpServletResponse();
+            unconfigured.doFilter(probe(ip, ""), res, chain);
+            assertEquals(429, res.getStatus());
         }
     }
 }
