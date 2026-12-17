@@ -25,7 +25,7 @@ public record TranscodingCallbackRequest(
         @NotBlank
         String tenantId,
 
-        /** R2 prefix for HLS output, e.g. "public/media/{entryId}/hls/" */
+        /** R2 prefix for HLS output, e.g. "private/media/{tenantId}/{entryId}/hls" */
         String hlsR2Prefix,
 
         /** Error message from the worker (if status=FAILED) */

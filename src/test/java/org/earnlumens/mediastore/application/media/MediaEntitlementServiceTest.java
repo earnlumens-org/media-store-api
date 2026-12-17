@@ -483,6 +483,32 @@ class MediaEntitlementServiceTest {
         assertEquals("public/media/entry-abc/hls-v1", buyer.hlsR2Prefix()); // version's own prefix still wins
     }
 
+    // ─── I-02(e): no computed legacy HLS path ────────────────────
+
+    @Test
+    void hlsReadyWithoutStoredPrefix_servesNoHlsPrefix_neverAComputedPublicPath() {
+        Entry e = freeEntry();
+        e.setHlsReady(true); // no stored prefix
+        when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID)).thenReturn(Optional.of(e));
+        configureFullAsset();
+
+        MediaEntitlementResponse viewer = service.checkEntitlement(TENANT, null, ENTRY_ID).orElseThrow();
+        assertEquals("private/media/entry-abc/video.mp4", viewer.r2Key()); // the file itself is still served
+        assertNull(viewer.hlsR2Prefix());
+    }
+
+    @Test
+    void hlsReadyWithStoredPrefix_servesExactlyThatPrefix() {
+        Entry e = freeEntry();
+        e.setHlsReady(true);
+        e.setHlsR2Prefix("private/media/" + TENANT + "/" + ENTRY_ID + "/hls");
+        when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID)).thenReturn(Optional.of(e));
+        configureFullAsset();
+
+        MediaEntitlementResponse viewer = service.checkEntitlement(TENANT, null, ENTRY_ID).orElseThrow();
+        assertEquals("private/media/" + TENANT + "/" + ENTRY_ID + "/hls", viewer.hlsR2Prefix());
+    }
+
     @Test
     void n8_unversionedEntry_neverListsAssets_s01() {
         when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID)).thenReturn(Optional.of(paidEntry()));

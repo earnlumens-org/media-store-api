@@ -172,15 +172,18 @@ public class MediaEntitlementService {
         Asset asset = optAsset.get();
 
         // Resolve HLS R2 prefix: the purchased version's own prefix when the
-        // buyer is pinned to it; otherwise the entry's (new transcodes) or the
-        // computed legacy prefix for entries that have hlsReady but no stored prefix.
+        // buyer is pinned to it; otherwise the entry's stored prefix. There is
+        // no computed fallback: the legacy "public/media/<id>/hls" layout was
+        // migrated and retired (I-02(e)), so an entry flagged hlsReady without
+        // a stored prefix has no HLS rendition to serve.
         String hlsPrefix = null;
         if (purchased != null && purchased.getHlsR2Prefix() != null) {
             hlsPrefix = purchased.getHlsR2Prefix();
         } else if (entry.isHlsReady()) {
-            hlsPrefix = entry.getHlsR2Prefix() != null
-                    ? entry.getHlsR2Prefix()
-                    : "public/media/" + entryId + "/hls";
+            hlsPrefix = entry.getHlsR2Prefix();
+            if (hlsPrefix == null) {
+                logger.warn("Entry flagged hlsReady without a stored HLS prefix: tenantId={}, entryId={}", tenantId, entryId);
+            }
         }
 
         return Optional.of(new MediaEntitlementResponse(
