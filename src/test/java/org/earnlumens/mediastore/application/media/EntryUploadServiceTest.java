@@ -443,8 +443,9 @@ class EntryUploadServiceTest {
         assertFalse(result);
     }
 
+    // EL-SEC-001: the moderation verdict is never the creator's to give.
     @Test
-    void updateStatus_inReviewToApproved_succeeds() {
+    void updateStatus_inReviewToApproved_isRefused() {
         Entry inReview = draftEntry();
         inReview.setStatus(EntryStatus.IN_REVIEW);
         when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID))
@@ -454,7 +455,9 @@ class EntryUploadServiceTest {
         boolean result = service.updateEntryStatus(
                 TENANT, USER_ID, ENTRY_ID, new UpdateEntryStatusRequest("APPROVED"));
 
-        assertTrue(result);
+        assertFalse(result);
+        assertEquals(EntryStatus.IN_REVIEW, inReview.getStatus());
+        verify(entryRepository, never()).save(any());
     }
 
     @Test
@@ -971,5 +974,211 @@ class EntryUploadServiceTest {
         verify(r2StorageService).deleteObject("private/media/entry-abc/full/uuid-img.jpg");
         verify(assetRepository, never()).save(any());
         verify(entryRepository, never()).save(any());
+    }
+
+    // ─── I-03 / EL-SEC-001: creator transition table ───────────
+
+    /** The complete creator table: every pair not listed here is refused. */
+    private static final java.util.Set<String> CREATOR_TRANSITIONS = java.util.Set.of(
+            "DRAFT>IN_REVIEW",
+            "APPROVED>PUBLISHED", "APPROVED>IN_REVIEW",
+            "REJECTED>DRAFT", "REJECTED>IN_REVIEW",
+            "PUBLISHED>UNLISTED", "PUBLISHED>SUSPENDED", "PUBLISHED>IN_REVIEW",
+            "UNLISTED>PUBLISHED", "UNLISTED>SUSPENDED",
+            "SUSPENDED>DRAFT",
+            "ARCHIVED>DRAFT",
+            "DELETED>DRAFT");
+
+    static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> allStatusPairs() {
+        return java.util.Arrays.stream(EntryStatus.values()).flatMap(from ->
+                java.util.Arrays.stream(EntryStatus.values()).map(to -> {
+                    boolean allowed = from != to
+                            && (to == EntryStatus.ARCHIVED || to == EntryStatus.DELETED
+                                || CREATOR_TRANSITIONS.contains(from + ">" + to));
+                    return org.junit.jupiter.params.provider.Arguments.of(from, to, allowed);
+                }));
+    }
+
+    @ParameterizedTest(name = "{0} -> {1} allowed={2}")
+    @MethodSource("allStatusPairs")
+    void updateStatus_creatorTransitionTable(EntryStatus from, EntryStatus to, boolean allowed) {
+        Entry entry = draftEntry();
+        entry.setStatus(from);
+        entry.setPreviousStatus(EntryStatus.APPROVED);
+        when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID)).thenReturn(Optional.of(entry));
+        when(entryRepository.save(any(Entry.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        boolean result = service.updateEntryStatus(
+                TENANT, USER_ID, ENTRY_ID, new UpdateEntryStatusRequest(to.name()));
+
+        assertEquals(allowed, result);
+        if (allowed) {
+            assertEquals(to, entry.getStatus());
+        } else {
+            assertEquals(from, entry.getStatus());
+            // A refused request must not touch the restore target either
+            // (ARCHIVED -> ARCHIVED used to overwrite it with ARCHIVED).
+            assertEquals(EntryStatus.APPROVED, entry.getPreviousStatus());
+            verify(entryRepository, never()).save(any());
+        }
+    }
+
+    // ─── I-03: edits cannot be used to dodge moderation ────────
+
+    @Test
+    void updateMetadata_inReview_moderatedTextChangeIsRefused() {
+        Entry entry = draftEntry();
+        entry.setStatus(EntryStatus.IN_REVIEW);
+        entry.setDescription("Reviewed description");
+        when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID)).thenReturn(Optional.of(entry));
+
+        for (var edit : java.util.List.of(
+                titleEdit("Swapped after submission"),
+                new org.earnlumens.mediastore.domain.media.dto.request.UpdateEntryMetadataRequest(
+                        null, "Swapped description", null, null, null, null, null, null, null, null, null, null),
+                new org.earnlumens.mediastore.domain.media.dto.request.UpdateEntryMetadataRequest(
+                        null, null, null, null, null, null, null, "Swapped body", null, null, null, null))) {
+            IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                    () -> service.updateEntryMetadata(TENANT, USER_ID, ENTRY_ID, edit));
+            assertEquals("ENTRY_IN_REVIEW", ex.getMessage());
+        }
+
+        assertEquals("My Video", entry.getTitle());
+        assertEquals("Reviewed description", entry.getDescription());
+        assertNull(entry.getResourceContent());
+        verify(entryRepository, never()).save(any());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = EntryStatus.class, names = {"IN_REVIEW", "DELETED"})
+    void updateMetadata_inReviewOrDeleted_unchangedTextWithPriceChangeIsStillAccepted(EntryStatus status) {
+        Entry entry = draftEntry();
+        entry.setStatus(status);
+        when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID)).thenReturn(Optional.of(entry));
+        when(entryRepository.save(any(Entry.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        assertTrue(service.updateEntryMetadata(TENANT, USER_ID, ENTRY_ID,
+                new org.earnlumens.mediastore.domain.media.dto.request.UpdateEntryMetadataRequest(
+                        "My Video", null, false, null, null, null, null, null, null, null, null, null)));
+
+        assertEquals(status, entry.getStatus());
+        verify(entryRepository).save(entry);
+    }
+
+    @Test
+    void updateMetadata_deleted_moderatedTextChangeIsRefused() {
+        Entry entry = draftEntry();
+        entry.setStatus(EntryStatus.DELETED);
+        entry.setPreviousStatus(EntryStatus.PUBLISHED);
+        when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID)).thenReturn(Optional.of(entry));
+
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> service.updateEntryMetadata(TENANT, USER_ID, ENTRY_ID, titleEdit("Swapped in the bin")));
+
+        assertEquals("ENTRY_DELETED", ex.getMessage());
+        assertEquals("My Video", entry.getTitle());
+        verify(entryRepository, never()).save(any());
+    }
+
+    @Test
+    void initUpload_deleted_isRefused() {
+        Entry entry = draftEntry();
+        entry.setStatus(EntryStatus.DELETED);
+        when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID)).thenReturn(Optional.of(entry));
+
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> service.initUpload(TENANT, USER_ID,
+                        new InitUploadRequest(ENTRY_ID, "thumb.png", "image/png", "THUMBNAIL", 256L)));
+
+        assertEquals("ENTRY_DELETED", ex.getMessage());
+        verify(uploadSessionRepository, never()).save(any());
+    }
+
+    @Test
+    void finalizeUpload_deleted_thumbnailIsRefusedAndObjectRemoved() {
+        // The session was opened before the entry went to the bin.
+        Entry entry = draftEntry();
+        entry.setStatus(EntryStatus.DELETED);
+        entry.setPreviousStatus(EntryStatus.PUBLISHED);
+        entry.setThumbnailR2Key("public/media/entry-abc/thumbnail/approved.jpg");
+        when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID)).thenReturn(Optional.of(entry));
+        stubSession("uid", "public/media/entry-abc/thumbnail/uuid-swap.jpg",
+                "image/jpeg", "swap.jpg", "THUMBNAIL", 50_000L);
+
+        IllegalArgumentException ex = assertThrows(IllegalArgumentException.class,
+                () -> service.finalizeUpload(TENANT, USER_ID, new FinalizeUploadRequest(
+                        "uid", ENTRY_ID, "public/media/entry-abc/thumbnail/uuid-swap.jpg",
+                        "image/jpeg", "swap.jpg", 50_000L, "THUMBNAIL",
+                        800, 450, null, null, null, null)));
+
+        assertEquals("ENTRY_DELETED", ex.getMessage());
+        assertEquals("public/media/entry-abc/thumbnail/approved.jpg", entry.getThumbnailR2Key());
+        verify(r2StorageService).deleteObject("public/media/entry-abc/thumbnail/uuid-swap.jpg");
+        verify(assetRepository, never()).save(any());
+        verify(entryRepository, never()).save(any());
+    }
+
+    // A review started before the entry went back to DRAFT must not approve
+    // whatever the creator turns the draft into afterwards.
+
+    private ModerationJob activeContentJob() {
+        ModerationJob job = new ModerationJob();
+        job.setId("mod-in-flight");
+        job.setTenantId(TENANT);
+        job.setEntryId(ENTRY_ID);
+        job.setStatus(ModerationJobStatus.PROCESSING);
+        when(moderationJobService.findActiveByTenantIdAndEntryId(TENANT, ENTRY_ID))
+                .thenReturn(Optional.of(job));
+        return job;
+    }
+
+    @Test
+    void updateStatus_archivedToDraft_cancelsTheReviewInFlight() {
+        Entry entry = draftEntry();
+        entry.setStatus(EntryStatus.ARCHIVED);
+        entry.setPreviousStatus(EntryStatus.IN_REVIEW);
+        when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID)).thenReturn(Optional.of(entry));
+        when(entryRepository.save(any(Entry.class))).thenAnswer(inv -> inv.getArgument(0));
+        ModerationJob job = activeContentJob();
+
+        assertTrue(service.updateEntryStatus(TENANT, USER_ID, ENTRY_ID, new UpdateEntryStatusRequest("DRAFT")));
+
+        assertEquals(EntryStatus.DRAFT, entry.getStatus());
+        verify(moderationJobService).cancelJob(eq(job), anyString());
+    }
+
+    @Test
+    void unarchiveAndRestore_landingOnDraft_cancelTheReviewInFlight() {
+        Entry entry = draftEntry();
+        entry.setStatus(EntryStatus.ARCHIVED);
+        entry.setPreviousStatus(null);
+        when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID)).thenReturn(Optional.of(entry));
+        when(entryRepository.save(any(Entry.class))).thenAnswer(inv -> inv.getArgument(0));
+        ModerationJob job = activeContentJob();
+
+        assertTrue(service.unarchiveEntry(TENANT, USER_ID, ENTRY_ID));
+        assertEquals(EntryStatus.DRAFT, entry.getStatus());
+
+        entry.setStatus(EntryStatus.DELETED);
+        entry.setPreviousStatus(EntryStatus.DRAFT);
+        assertTrue(service.restoreDeletedEntry(TENANT, USER_ID, ENTRY_ID));
+        assertEquals(EntryStatus.DRAFT, entry.getStatus());
+
+        verify(moderationJobService, times(2)).cancelJob(eq(job), anyString());
+    }
+
+    @Test
+    void unarchive_backToInReview_keepsTheReviewInFlight() {
+        Entry entry = draftEntry();
+        entry.setStatus(EntryStatus.ARCHIVED);
+        entry.setPreviousStatus(EntryStatus.IN_REVIEW);
+        when(entryRepository.findByTenantIdAndId(TENANT, ENTRY_ID)).thenReturn(Optional.of(entry));
+        when(entryRepository.save(any(Entry.class))).thenAnswer(inv -> inv.getArgument(0));
+        activeContentJob();
+
+        assertTrue(service.unarchiveEntry(TENANT, USER_ID, ENTRY_ID));
+
+        assertEquals(EntryStatus.IN_REVIEW, entry.getStatus());
+        verify(moderationJobService, never()).cancelJob(any(), anyString());
     }
 }

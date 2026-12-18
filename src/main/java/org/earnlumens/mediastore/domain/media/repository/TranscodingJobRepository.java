@@ -40,4 +40,10 @@ public interface TranscodingJobRepository {
 
     /** Find jobs by entry, useful for checking if an entry already has a pending/active job. */
     Optional<TranscodingJob> findActiveByTenantIdAndEntryId(String tenantId, String entryId);
+
+    /** The most recently created job of the entry, terminal ones included. */
+    Optional<TranscodingJob> findMostRecentByTenantIdAndEntryId(String tenantId, String entryId);
+
+    /** Whether the asset already has a job, in any status. */
+    boolean existsByTenantIdAndAssetId(String tenantId, String assetId);
 }

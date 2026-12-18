@@ -30,4 +30,9 @@ public interface TranscodingJobMongoRepository extends MongoRepository<Transcodi
      */
     @Query("{ 'tenantId': ?0, 'entryId': ?1, 'status': { $in: ['PENDING', 'DISPATCHED', 'PROCESSING'] } }")
     Optional<TranscodingJobEntity> findActiveByTenantIdAndEntryId(String tenantId, String entryId);
+
+    /** The most recently created job of the entry, whatever its status. */
+    Optional<TranscodingJobEntity> findFirstByTenantIdAndEntryIdOrderByCreatedAtDescIdDesc(String tenantId, String entryId);
+
+    boolean existsByTenantIdAndAssetId(String tenantId, String assetId);
 }

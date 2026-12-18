@@ -166,6 +166,32 @@ class TranscodingGateTest {
         verify(entryRepository, never()).save(any(Entry.class));
     }
 
+    // INC-01: a VIDEO whose encode ended in failure has nothing to play.
+    // The lookup itself runs against a real database in
+    // TranscodingFailureGateIntegrationTest; here only the service wiring.
+    @Test
+    void publish_isBlocked_whenTranscodingFailed() {
+        seedEntry(EntryStatus.APPROVED);
+        when(transcodingJobService.hasFailedTranscoding(TENANT, ENTRY)).thenReturn(true);
+
+        IllegalArgumentException ex = assertThrows(
+                IllegalArgumentException.class,
+                () -> uploadService.updateEntryStatus(TENANT, USER, ENTRY,
+                        new UpdateEntryStatusRequest("PUBLISHED")));
+
+        assertEquals("TRANSCODING_FAILED", ex.getMessage());
+        verify(entryRepository, never()).save(any(Entry.class));
+    }
+
+    @Test
+    void archive_isAllowed_whenTranscodingFailed() {
+        seedEntry(EntryStatus.APPROVED);
+        when(transcodingJobService.hasFailedTranscoding(TENANT, ENTRY)).thenReturn(true);
+
+        assertTrue(uploadService.updateEntryStatus(TENANT, USER, ENTRY,
+                new UpdateEntryStatusRequest("ARCHIVED")));
+    }
+
     @Test
     void archive_isAllowed_whileTranscoding() {
         // The creator must always be able to abandon a half-encoded entry.
