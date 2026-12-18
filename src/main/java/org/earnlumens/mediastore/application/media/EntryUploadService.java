@@ -168,6 +168,9 @@ public class EntryUploadService {
     /** Error code (409) when a FULL upload is attempted on an entry whose file is locked (H8 / T-1). */
     public static final String FULL_ASSET_LOCKED = "FULL_ASSET_LOCKED";
 
+    /** Error code when moderated content is edited or uploaded on a soft-deleted entry. */
+    private static final String ENTRY_DELETED = "ENTRY_DELETED";
+
     /**
      * Entry statuses in which the FULL file may still be uploaded or replaced
      * (H8 action 2) — <b>provided the entry has never been published</b>: see
@@ -453,6 +456,13 @@ public class EntryUploadService {
 
         MediaKind kind = MediaKind.valueOf(request.kind());
         requireFullUploadAllowed(entry, kind, "initUpload");
+
+        // A deleted entry takes no new asset of any kind: its thumbnail and
+        // preview would be written live and come back unreviewed on restore.
+        if (entry.getStatus() == EntryStatus.DELETED) {
+            logger.warn("initUpload: refused, entry {} is deleted", request.entryId());
+            throw new IllegalArgumentException(ENTRY_DELETED);
+        }
         String sanitizedFileName = sanitizeFileName(request.fileName());
 
         // ── Boundary defense: reject dangerous / unsupported file types ──
@@ -651,6 +661,17 @@ public class EntryUploadService {
                 logger.warn("H8 gate: could not delete rejected upload {}: {}", r2Key, e.getMessage());
             }
             throw locked;
+        }
+
+        // Same rule as initUpload, for a session opened before the deletion.
+        if (entry.getStatus() == EntryStatus.DELETED) {
+            logger.warn("finalizeUpload: refused, entry {} is deleted", request.entryId());
+            try {
+                r2StorageService.deleteObject(r2Key);
+            } catch (Exception e) {
+                logger.warn("finalizeUpload: could not delete rejected upload {}: {}", r2Key, e.getMessage());
+            }
+            throw new IllegalArgumentException(ENTRY_DELETED);
         }
 
         // ── Verify the bytes actually landed in R2 and get the true size ──
@@ -944,6 +965,19 @@ public class EntryUploadService {
             throw new IllegalArgumentException("CONTENT_BLOCKED");
         }
 
+        // ── Edits must not dodge moderation ──
+        // A deleted entry is restored straight to its previous status, and a
+        // review in progress decides on the content it was dispatched with:
+        // in both cases a live write of moderated text would never be looked
+        // at. Commercial fields are not moderated and stay editable.
+        if ((entry.getStatus() == EntryStatus.DELETED || entry.getStatus() == EntryStatus.IN_REVIEW)
+                && changesModeratedText(entry, request)) {
+            logger.warn("updateEntryMetadata: refused, moderated text of entry {} cannot change in status {}",
+                    entryId, entry.getStatus());
+            throw new IllegalArgumentException(
+                    entry.getStatus() == EntryStatus.DELETED ? ENTRY_DELETED : "ENTRY_IN_REVIEW");
+        }
+
         // ── Block edits while transcoding to avoid races between worker output and entry state ──
         if (isTranscodingInProgress(tenantId, entry)) {
             logger.warn("updateEntryMetadata: blocked, transcoding in progress for entry={}", entryId);
@@ -1028,6 +1062,13 @@ public class EntryUploadService {
 
         logger.info("updateEntryMetadata: entryId={}, title={}", entryId, entry.getTitle());
         return true;
+    }
+
+    private static boolean changesModeratedText(Entry entry, UpdateEntryMetadataRequest request) {
+        return (request.title() != null && !request.title().equals(entry.getTitle()))
+                || (request.description() != null && !request.description().equals(entry.getDescription()))
+                || (request.resourceContent() != null
+                        && !request.resourceContent().equals(entry.getResourceContent()));
     }
 
     /**
@@ -1155,6 +1196,13 @@ public class EntryUploadService {
             throw new IllegalArgumentException("TRANSCODING_IN_PROGRESS");
         }
 
+        // ── Never publish a VIDEO whose encode ended in failure ──
+        // There is no HLS output to serve; the entry would go live unplayable.
+        if (newStatus == EntryStatus.PUBLISHED && isTranscodingFailed(tenantId, entry)) {
+            logger.warn("updateEntryStatus: blocked publish, transcoding failed for entry={}", entryId);
+            throw new IllegalArgumentException("TRANSCODING_FAILED");
+        }
+
         // ── Abuse prevention: burst detection on submit for review ────
         if (newStatus == EntryStatus.IN_REVIEW) {
             long inReviewCount = entryRepository.countByTenantIdAndUserIdAndStatus(
@@ -1187,6 +1235,10 @@ public class EntryUploadService {
         entry.setStatus(newStatus);
         entryRepository.save(entry);
 
+        if (newStatus == EntryStatus.DRAFT) {
+            voidReviewInFlight(tenantId, entry);
+        }
+
         // When transitioning to IN_REVIEW, create a moderation job
         if (newStatus == EntryStatus.IN_REVIEW) {
             createModerationJob(tenantId, entry);
@@ -1211,6 +1263,19 @@ public class EntryUploadService {
     private void supersedeActiveModerationJob(String tenantId, Entry entry, String reason) {
         moderationJobService.findActiveByTenantIdAndEntryId(tenantId, entry.getId())
                 .ifPresent(activeJob -> moderationJobService.cancelJob(activeJob, reason));
+    }
+
+    /**
+     * A {@code DRAFT} is freely editable (file included) and must be
+     * resubmitted, so a content review still running from an earlier
+     * submission is void: left alone, its approval would land on whatever
+     * the creator turned the draft into. A pending-version job reviews its
+     * own slot and is not affected.
+     */
+    private void voidReviewInFlight(String tenantId, Entry entry) {
+        moderationJobService.findActiveByTenantIdAndEntryId(tenantId, entry.getId())
+                .filter(activeJob -> !activeJob.isPendingVersionScope())
+                .ifPresent(activeJob -> moderationJobService.cancelJob(activeJob, "Entry returned to DRAFT"));
     }
 
     /**
@@ -1331,6 +1396,9 @@ public class EntryUploadService {
         entry.setStatus(restoreTo);
         entry.setPreviousStatus(null);
         entryRepository.save(entry);
+        if (restoreTo == EntryStatus.DRAFT) {
+            voidReviewInFlight(tenantId, entry);
+        }
         return true;
     }
 
@@ -1368,6 +1436,9 @@ public class EntryUploadService {
         entry.setStatus(restoreTo);
         entry.setPreviousStatus(null);
         entryRepository.save(entry);
+        if (restoreTo == EntryStatus.DRAFT) {
+            voidReviewInFlight(tenantId, entry);
+        }
         return true;
     }
 
@@ -1635,6 +1706,20 @@ public class EntryUploadService {
                 .orElse(false);
     }
 
+    /**
+     * Returns true when the latest transcoding job for a VIDEO entry ended
+     * without output: {@code DEAD} (retries exhausted) or {@code FAILED}.
+     */
+    private boolean isTranscodingFailed(String tenantId, Entry entry) {
+        if (entry.getType() != EntryType.VIDEO) {
+            return false;
+        }
+        return transcodingJobService.findLatestByTenantIdAndEntryId(tenantId, entry.getId())
+                .map(job -> job.getStatus() == TranscodingJobStatus.DEAD
+                        || job.getStatus() == TranscodingJobStatus.FAILED)
+                .orElse(false);
+    }
+
     private OwnerEntryResponse toOwnerResponse(Entry entry, String transcodingStatus) {
         java.time.format.DateTimeFormatter fmt = java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME;
         return new OwnerEntryResponse(
@@ -1700,7 +1785,16 @@ public class EntryUploadService {
         }
     }
 
+    /**
+     * Transitions the creator may request. The moderation verdict
+     * ({@code IN_REVIEW → APPROVED | REJECTED}) and lifting a suspension
+     * ({@code SUSPENDED → PUBLISHED}) are not among them: they belong to the
+     * moderation pipeline and to moderators (EL-SEC-001).
+     */
     private boolean isValidStatusTransition(EntryStatus current, EntryStatus target) {
+        // A no-op is never a transition: ARCHIVED → ARCHIVED would overwrite
+        // previousStatus and lose the status to restore to.
+        if (current == target) return false;
         // Any status can transition to ARCHIVED (creator can always archive)
         if (target == EntryStatus.ARCHIVED) return true;
         // Any status can transition to DELETED (creator can always soft-delete)
@@ -1708,13 +1802,13 @@ public class EntryUploadService {
 
         return switch (current) {
             case DRAFT -> target == EntryStatus.IN_REVIEW;
-            case IN_REVIEW -> target == EntryStatus.APPROVED || target == EntryStatus.REJECTED;
+            case IN_REVIEW -> false;
             case APPROVED -> target == EntryStatus.PUBLISHED || target == EntryStatus.IN_REVIEW;
             case REJECTED -> target == EntryStatus.DRAFT || target == EntryStatus.IN_REVIEW;
             case PUBLISHED -> target == EntryStatus.UNLISTED || target == EntryStatus.SUSPENDED
                     || target == EntryStatus.IN_REVIEW;
             case UNLISTED -> target == EntryStatus.PUBLISHED || target == EntryStatus.SUSPENDED;
-            case SUSPENDED -> target == EntryStatus.PUBLISHED || target == EntryStatus.DRAFT;
+            case SUSPENDED -> target == EntryStatus.DRAFT;
             case ARCHIVED -> target == EntryStatus.DRAFT;
             case DELETED -> target == EntryStatus.DRAFT;
         };
