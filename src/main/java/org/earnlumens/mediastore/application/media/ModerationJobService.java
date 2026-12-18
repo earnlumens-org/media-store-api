@@ -549,6 +549,13 @@ public class ModerationJobService {
         }
 
         Asset asset = optAsset.get();
+        // One job per file: a job that already ended for this asset (DEAD or
+        // FAILED) is not silently re-enqueued by an approval or a publish.
+        if (transcodingJobService.hasJobForAsset(tenantId, asset.getId())) {
+            logger.warn("moderation: skipping TranscodingJob creation — asset={} of entry={} already has a job",
+                    asset.getId(), entry.getId());
+            return;
+        }
         TranscodingJob job = new TranscodingJob();
         job.setTenantId(tenantId);
         job.setEntryId(entry.getId());

@@ -71,4 +71,15 @@ public class TranscodingJobRepositoryImpl implements TranscodingJobRepository {
     public Optional<TranscodingJob> findActiveByTenantIdAndEntryId(String tenantId, String entryId) {
         return mongoRepository.findActiveByTenantIdAndEntryId(tenantId, entryId).map(mapper::toModel);
     }
+
+    @Override
+    public Optional<TranscodingJob> findMostRecentByTenantIdAndEntryId(String tenantId, String entryId) {
+        return mongoRepository.findFirstByTenantIdAndEntryIdOrderByCreatedAtDescIdDesc(tenantId, entryId)
+                .map(mapper::toModel);
+    }
+
+    @Override
+    public boolean existsByTenantIdAndAssetId(String tenantId, String assetId) {
+        return mongoRepository.existsByTenantIdAndAssetId(tenantId, assetId);
+    }
 }

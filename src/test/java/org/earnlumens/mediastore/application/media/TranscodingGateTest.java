@@ -167,37 +167,26 @@ class TranscodingGateTest {
     }
 
     // INC-01: a VIDEO whose encode ended in failure has nothing to play.
+    // The lookup itself runs against a real database in
+    // TranscodingFailureGateIntegrationTest; here only the service wiring.
     @Test
     void publish_isBlocked_whenTranscodingFailed() {
-        for (TranscodingJobStatus failed : new TranscodingJobStatus[] {
-                TranscodingJobStatus.DEAD, TranscodingJobStatus.FAILED}) {
-            seedEntry(EntryStatus.APPROVED);
-            seedJob(failed);
-
-            IllegalArgumentException ex = assertThrows(
-                    IllegalArgumentException.class,
-                    () -> uploadService.updateEntryStatus(TENANT, USER, ENTRY,
-                            new UpdateEntryStatusRequest("PUBLISHED")));
-
-            assertEquals("TRANSCODING_FAILED", ex.getMessage());
-        }
-        verify(entryRepository, never()).save(any(Entry.class));
-    }
-
-    @Test
-    void publish_isAllowed_onceTranscodingCompleted() {
         seedEntry(EntryStatus.APPROVED);
-        seedJob(TranscodingJobStatus.COMPLETED);
+        when(transcodingJobService.hasFailedTranscoding(TENANT, ENTRY)).thenReturn(true);
 
-        assertTrue(uploadService.updateEntryStatus(TENANT, USER, ENTRY,
-                new UpdateEntryStatusRequest("PUBLISHED")));
-        verify(entryRepository).save(any(Entry.class));
+        IllegalArgumentException ex = assertThrows(
+                IllegalArgumentException.class,
+                () -> uploadService.updateEntryStatus(TENANT, USER, ENTRY,
+                        new UpdateEntryStatusRequest("PUBLISHED")));
+
+        assertEquals("TRANSCODING_FAILED", ex.getMessage());
+        verify(entryRepository, never()).save(any(Entry.class));
     }
 
     @Test
     void archive_isAllowed_whenTranscodingFailed() {
         seedEntry(EntryStatus.APPROVED);
-        seedJob(TranscodingJobStatus.DEAD);
+        when(transcodingJobService.hasFailedTranscoding(TENANT, ENTRY)).thenReturn(true);
 
         assertTrue(uploadService.updateEntryStatus(TENANT, USER, ENTRY,
                 new UpdateEntryStatusRequest("ARCHIVED")));

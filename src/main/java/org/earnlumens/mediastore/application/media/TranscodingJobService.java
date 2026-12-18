@@ -333,8 +333,9 @@ public class TranscodingJobService {
     }
 
     /**
-     * Finds the most recent active (non-terminal) transcoding job for an entry,
-     * or the latest completed/dead job if no active job exists.
+     * Finds the active (PENDING, DISPATCHED, PROCESSING) transcoding job of an
+     * entry. Returns empty when the last job is terminal (COMPLETED, FAILED,
+     * DEAD): use {@link #hasFailedTranscoding} to tell a failed encode apart.
      * Used by Creator Studio to show transcoding status.
      */
     public Optional<TranscodingJob> findLatestByTenantIdAndEntryId(String tenantId, String entryId) {
@@ -349,6 +350,23 @@ public class TranscodingJobService {
         // we can look up via the active query which returns empty — no terminal lookup needed
         // because the asset status (READY/FAILED) is the source of truth for terminal states.
         return Optional.empty();
+    }
+
+    /**
+     * True when the most recent transcoding job of the entry ended without
+     * output: {@code DEAD} (retries exhausted) or {@code FAILED}. A later job
+     * for a replacement file supersedes an earlier failure.
+     */
+    public boolean hasFailedTranscoding(String tenantId, String entryId) {
+        return jobRepository.findMostRecentByTenantIdAndEntryId(tenantId, entryId)
+                .map(job -> job.getStatus() == TranscodingJobStatus.DEAD
+                        || job.getStatus() == TranscodingJobStatus.FAILED)
+                .orElse(false);
+    }
+
+    /** Whether the asset already has a transcoding job, in any status. */
+    public boolean hasJobForAsset(String tenantId, String assetId) {
+        return jobRepository.existsByTenantIdAndAssetId(tenantId, assetId);
     }
 
     // ─── Callback handlers (called by TranscodingCallbackController) ─

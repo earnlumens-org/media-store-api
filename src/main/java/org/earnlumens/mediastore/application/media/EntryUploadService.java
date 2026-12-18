@@ -1714,10 +1714,7 @@ public class EntryUploadService {
         if (entry.getType() != EntryType.VIDEO) {
             return false;
         }
-        return transcodingJobService.findLatestByTenantIdAndEntryId(tenantId, entry.getId())
-                .map(job -> job.getStatus() == TranscodingJobStatus.DEAD
-                        || job.getStatus() == TranscodingJobStatus.FAILED)
-                .orElse(false);
+        return transcodingJobService.hasFailedTranscoding(tenantId, entry.getId());
     }
 
     private OwnerEntryResponse toOwnerResponse(Entry entry, String transcodingStatus) {
