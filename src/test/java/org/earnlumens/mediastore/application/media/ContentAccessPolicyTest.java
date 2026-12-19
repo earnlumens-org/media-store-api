@@ -398,4 +398,31 @@ class ContentAccessPolicyTest {
         ContentAccessPolicy.Result r = policy.evaluate(TENANT, e, BUYER);
         assertThat(r.rightStart()).isEqualTo(T0.plusDays(15));
         assertThat(ContentVersionService.purchasedVersion(e, r.rightStart())).isNull(); // v2 == current ⇒ live
-    }}
+    }
+
+    // ─── I-04 / EL-MT-005: only the entry owner's collections release it ───
+
+    @Test
+    void collectionOfAnotherCreator_grantsNothingOverTheEntry() {
+        // Stored before the write-side check existed: STRANGER bundled OWNER's
+        // paid entry into a collection of their own and BUYER bought it.
+        Collection foreign = paidCollection(CollectionStatus.PUBLISHED, new CollectionItem(ENTRY, 0));
+        foreign.setUserId(STRANGER);
+        stubCollectionPurchase(BUYER, foreign, null);
+
+        assertThat(policy.evaluate(TENANT, paid(EntryStatus.PUBLISHED), BUYER).decision()).isEqualTo(AccessDecision.DENIED_LOCKED);
+        assertThat(policy.evaluate(TENANT, paid(EntryStatus.ARCHIVED), BUYER).decision()).isEqualTo(AccessDecision.DENIED_HIDDEN);
+    }
+
+    @Test
+    void collectionOfAnotherCreator_doesNotHideARightHeldThroughTheOwnersCollection() {
+        Collection foreign = paidCollection(CollectionStatus.PUBLISHED, new CollectionItem(ENTRY, 0));
+        foreign.setId("coll-foreign");
+        foreign.setUserId(STRANGER);
+        Collection own = paidCollection(CollectionStatus.PUBLISHED, new CollectionItem(ENTRY, 0));
+        stubCollectionPurchase(BUYER, own, null);
+        when(collections.findByTenantIdAndItemsEntryId(TENANT, ENTRY)).thenReturn(List.of(foreign, own));
+
+        assertThat(policy.evaluate(TENANT, paid(EntryStatus.PUBLISHED), BUYER).decision()).isEqualTo(AccessDecision.ALLOWED);
+    }
+}

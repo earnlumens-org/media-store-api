@@ -236,6 +236,14 @@ public class CollectionService {
                 .map(CollectionItem::getEntryId).toList();
         if (!itemEntryIds.isEmpty()) {
             List<Entry> entries = entryRepository.findByTenantIdAndIdIn(tenantId, itemEntryIds);
+            // Items stored before addItem checked ownership: a collection
+            // holding another creator's entry is not sent to review.
+            boolean foreign = entries.stream().anyMatch(e -> !collection.getUserId().equals(e.getUserId()));
+            if (foreign) {
+                logger.warn("publishCollection: collection {} of user {} holds entries of another creator",
+                        collectionId, userId);
+                throw new IllegalArgumentException("COLLECTION_HAS_FOREIGN_ENTRIES");
+            }
             List<String> nonPublished = entries.stream()
                     .filter(e -> e.getStatus() != EntryStatus.PUBLISHED)
                     .map(Entry::getId).toList();
@@ -387,8 +395,13 @@ public class CollectionService {
             return false;
         }
 
-        // Verify the entry exists and is published
+        // Verify the entry exists, belongs to the collection's creator and is
+        // published. A collection is sold by its creator and releases every
+        // entry it holds, so it only takes that creator's own entries
+        // (EL-MT-005). Another creator's entry is answered exactly like a
+        // missing one: nothing about it is disclosed.
         Entry entry = entryRepository.findByTenantIdAndId(tenantId, entryId)
+                .filter(e -> userId.equals(e.getUserId()))
                 .orElseThrow(() -> new IllegalArgumentException("Entry not found: " + entryId));
         if (entry.getStatus() != EntryStatus.PUBLISHED) {
             throw new IllegalArgumentException("Only PUBLISHED entries can be added to a collection");

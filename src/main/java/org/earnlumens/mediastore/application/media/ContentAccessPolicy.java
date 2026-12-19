@@ -130,7 +130,7 @@ public class ContentAccessPolicy {
             // 4. Collection entitlement — union by right date over the
             //    membership history, in ANY collection status (H2 / D-20);
             //    a blocked collection grants nothing.
-            Optional<LocalDateTime> viaCollection = collectionRightStart(tenantId, entry.getId(), viewerUserId);
+            Optional<LocalDateTime> viaCollection = collectionRightStart(tenantId, entry, viewerUserId);
             if (directRight || viaCollection.isPresent()) {
                 LocalDateTime start = directRight ? direct.get().getGrantedAt() : null;
                 if (viaCollection.isPresent() && (start == null || viaCollection.get().isBefore(start))) {
@@ -172,14 +172,16 @@ public class ContentAccessPolicy {
 
     /**
      * Union-by-right-date rule (D-20 / S-04): the viewer reaches {@code entryId}
-     * through a collection when some paid, unblocked collection — in any
-     * status — holds a membership record of the entry that is active or was
+     * through a collection when some paid, unblocked collection of the
+     * entry's own creator — in any status — holds a membership record of the
+     * entry that is active or was
      * removed at or after the viewer's {@code grantedAt}, backed by a
      * confirmed order. Returns the earliest instant such a right reached the
      * entry ({@code max(grantedAt, addedAt)}, S-07), or empty when none does.
      * Nothing is ever written: the history lives in the collection.
      */
-    private Optional<LocalDateTime> collectionRightStart(String tenantId, String entryId, String viewerUserId) {
+    private Optional<LocalDateTime> collectionRightStart(String tenantId, Entry entry, String viewerUserId) {
+        String entryId = entry.getId();
         List<Collection> parents = collectionRepository.findByTenantIdAndItemsEntryId(tenantId, entryId);
         if (parents.isEmpty()) {
             return Optional.empty();
@@ -187,6 +189,10 @@ public class ContentAccessPolicy {
         Map<String, Collection> eligible = parents.stream()
                 .filter(Collection::isPaid)
                 .filter(c -> !c.isBlocked())
+                // Only the entry's own creator can sell it inside a collection:
+                // a membership in someone else's collection releases nothing
+                // (EL-MT-005), whatever is stored.
+                .filter(c -> c.getUserId() != null && c.getUserId().equals(entry.getUserId()))
                 .collect(Collectors.toMap(Collection::getId, c -> c, (a, b) -> a, LinkedHashMap::new));
         if (eligible.isEmpty()) {
             return Optional.empty();
