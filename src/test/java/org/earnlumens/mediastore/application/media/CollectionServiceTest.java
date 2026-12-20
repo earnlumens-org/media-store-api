@@ -304,4 +304,64 @@ class CollectionServiceTest {
         i.setPosition(null);
         return i;
     }
+
+    // ─── I-04 / EL-MT-005: a collection only holds its owner's entries ───
+
+    private void stubEntryOf(String entryId, String ownerId, EntryStatus status) {
+        Entry foreign = entry(entryId);
+        foreign.setUserId(ownerId);
+        foreign.setStatus(status);
+        when(entries.findByTenantIdAndId(TENANT, entryId)).thenReturn(Optional.of(foreign));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = EntryStatus.class, names = {"PUBLISHED", "DRAFT"})
+    void addItem_entryOfAnotherCreator_isRefusedExactlyLikeAMissingEntry(EntryStatus status) {
+        stubEntryOf("V", STRANGER, status);
+        when(entries.findByTenantIdAndId(TENANT, "missing")).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> service.addItem(TENANT, OWNER, COLL, "V"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Entry not found: V");
+        // Same answer as an id that does not exist: nothing about the foreign
+        // entry (not even its status) is disclosed.
+        assertThatThrownBy(() -> service.addItem(TENANT, OWNER, COLL, "missing"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Entry not found: missing");
+
+        assertThat(collection.getItems()).extracting(CollectionItem::getEntryId).containsExactly("A", "B");
+        verify(collections, never()).save(any());
+    }
+
+    @Test
+    void publishCollection_holdingAnEntryOfAnotherCreator_isRefused() {
+        collection.setPaid(false);
+        collection.setStatus(CollectionStatus.DRAFT);
+        collection.setItems(new ArrayList<>(List.of(new CollectionItem("A", 0), new CollectionItem("V", 1))));
+        when(entries.findByTenantIdAndIdIn(eq(TENANT), anyList())).thenAnswer(inv -> {
+            List<String> ids = inv.getArgument(1);
+            return ids.stream().map(id -> {
+                Entry e = entry(id);
+                if ("V".equals(id)) e.setUserId(STRANGER);
+                return e;
+            }).toList();
+        });
+
+        assertThatThrownBy(() -> service.publishCollection(TENANT, OWNER, COLL))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("COLLECTION_HAS_FOREIGN_ENTRIES");
+
+        assertThat(collection.getStatus()).isEqualTo(CollectionStatus.DRAFT);
+        verify(collections, never()).save(any());
+    }
+
+    @Test
+    void publishCollection_withItsOwnersEntries_stillGoesToReview() {
+        collection.setPaid(false);
+        collection.setStatus(CollectionStatus.DRAFT);
+
+        assertThat(service.publishCollection(TENANT, OWNER, COLL)).isTrue();
+
+        assertThat(collection.getStatus()).isEqualTo(CollectionStatus.IN_REVIEW);
+    }
 }
