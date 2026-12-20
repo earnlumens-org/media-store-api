@@ -115,6 +115,11 @@ public class ModerationJobRepositoryImpl implements ModerationJobRepository {
     }
 
     @Override
+    public boolean confirmDispatch(String tenantId, String jobId, LocalDateTime claimedAt, LocalDateTime startedAt) {
+        return JobDispatchClaim.confirm(mongoTemplate, COLLECTION, tenantId, jobId, claimedAt, startedAt);
+    }
+
+    @Override
     public boolean claimCompletion(String tenantId, String jobId) {
         Bson filter = Filters.and(
                 idFilter(jobId),

@@ -57,6 +57,15 @@ public interface TranscodingJobRepository {
      */
     boolean releaseDispatchClaim(String tenantId, String jobId, LocalDateTime claimedAt);
 
+    /**
+     * The worker of a claimed job has been started: moves {@code lastHeartbeat}
+     * to {@code startedAt}, only if the job still carries the claim taken at
+     * {@code claimedAt}. Its heartbeat timeout counts from here.
+     *
+     * @return whether the job still carried the claim
+     */
+    boolean confirmDispatch(String tenantId, String jobId, LocalDateTime claimedAt, LocalDateTime startedAt);
+
     /** Find jobs by entry, useful for checking if an entry already has a pending/active job. */
     Optional<TranscodingJob> findActiveByTenantIdAndEntryId(String tenantId, String entryId);
 

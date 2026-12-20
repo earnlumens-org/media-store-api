@@ -431,23 +431,99 @@ class TranscodingJobServiceTest {
         }
 
         @Test
-        void oneJob_isClaimedBeforeItIsDispatched_andNothingIsWrittenAfterwards() {
+        void oneJob_isClaimedBeforeItIsDispatched_andConfirmedAfterwards() {
             TranscodingJob job = pending("job-1");
             claimable(job);
             queue(job);
+            when(jobRepository.confirmDispatch(any(), any(), any(), any())).thenReturn(true);
 
             assertEquals(1, service.dispatchPendingJobs());
 
             var order = inOrder(jobRepository, dispatchPort);
             order.verify(jobRepository).claimForDispatch(eq("earnlumens"), eq("job-1"), any());
             order.verify(dispatchPort).dispatch(job);
+            order.verify(jobRepository).confirmDispatch(eq("earnlumens"), eq("job-1"), eq(job.getDispatchedAt()), any());
             assertEquals(TranscodingJobStatus.DISPATCHED, job.getStatus());
             assertNotNull(job.getDispatchedAt());
-            assertEquals(job.getDispatchedAt(), job.getLastHeartbeat());
-            // The claim is the only write: no save after the dispatch that could fail
-            // and leave a dispatched job PENDING.
+            // No whole-document save after the dispatch that could fail and leave a
+            // dispatched job PENDING: the only write is the conditional confirmation.
             verify(jobRepository, never()).save(any());
             verify(jobRepository, never()).releaseDispatchClaim(any(), any(), any());
+        }
+
+        @Test
+        void confirmationCannotBeWritten_theJobStillCountsAsDispatched() {
+            TranscodingJob job = pending("job-1");
+            claimable(job);
+            queue(job);
+            when(jobRepository.confirmDispatch(any(), any(), any(), any()))
+                    .thenThrow(new DataAccessResourceFailureException("database unavailable"));
+
+            assertEquals(1, service.dispatchPendingJobs());
+
+            verify(dispatchPort).dispatch(job);
+            verify(jobRepository, never()).releaseDispatchClaim(any(), any(), any());
+            verify(jobRepository, never()).save(any());
+        }
+
+        /** A dispatch slower than the heartbeat timeout looks, to the watchdog, like a silent worker. */
+        @Test
+        void jobThisInstanceIsDispatching_isLeftAloneByItsWatchdog_andOnlyMeanwhile() {
+            TranscodingJob job = pending("job-1");
+            claimable(job);
+            queue(job);
+            when(jobRepository.findAllStaleJobs(any(), anyInt())).thenReturn(List.of(job));
+            int[] recoveredWhileInFlight = {-1};
+            doAnswer(inv -> {
+                recoveredWhileInFlight[0] = service.recoverStaleJobs();
+                return null;
+            }).when(dispatchPort).dispatch(job);
+
+            assertEquals(1, service.dispatchPendingJobs());
+
+            assertEquals(0, recoveredWhileInFlight[0]);
+            verify(jobRepository, never()).save(any());
+
+            // Once the dispatch is over the job is the watchdog's again.
+            assertEquals(1, service.recoverStaleJobs());
+            verify(jobRepository).save(job);
+        }
+
+        /** Two threads of this instance on the same job: the loser's return must not expose the winner's dispatch. */
+        @Test
+        void jobAlsoTriedByASecondThreadOfThisInstance_staysWithItsDispatcherUntilThatOneIsDone() throws Exception {
+            TranscodingJob job = pending("job-1");
+            queue(job);
+            when(jobRepository.findAllStaleJobs(any(), anyInt())).thenReturn(List.of(job));
+            java.util.concurrent.atomic.AtomicInteger claims = new java.util.concurrent.atomic.AtomicInteger();
+            when(jobRepository.claimForDispatch(eq("earnlumens"), eq("job-1"), any())).thenAnswer(inv -> {
+                if (claims.incrementAndGet() > 1) {
+                    return Optional.empty();
+                }
+                LocalDateTime claimedAt = inv.getArgument(2);
+                job.setDispatchedAt(claimedAt);
+                job.setLastHeartbeat(claimedAt);
+                return Optional.of(job);
+            });
+            java.util.concurrent.CountDownLatch winnerIsDispatching = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.CountDownLatch letTheWinnerFinish = new java.util.concurrent.CountDownLatch(1);
+            doAnswer(inv -> {
+                winnerIsDispatching.countDown();
+                letTheWinnerFinish.await(20, java.util.concurrent.TimeUnit.SECONDS);
+                return null;
+            }).when(dispatchPort).dispatch(job);
+
+            Thread winner = new Thread(() -> service.dispatchPendingJobs());
+            winner.start();
+            assertTrue(winnerIsDispatching.await(20, java.util.concurrent.TimeUnit.SECONDS));
+
+            assertEquals(0, service.dispatchPendingJobs()); // the second thread: no claim, returns at once
+            assertEquals(0, service.recoverStaleJobs());    // the winner's dispatch is still in flight
+            verify(jobRepository, never()).save(any());
+
+            letTheWinnerFinish.countDown();
+            winner.join(20_000);
+            assertEquals(1, service.recoverStaleJobs());
         }
 
         @Test
@@ -511,6 +587,11 @@ class TranscodingJobServiceTest {
             // Left DISPATCHED with no worker: the watchdog's case, not the dispatcher's.
             verify(dispatchPort).dispatch(ok);
             verify(jobRepository, never()).save(any());
+
+            // And the watchdog does take it: the dispatch is no longer in flight.
+            when(jobRepository.findAllStaleJobs(any(), anyInt())).thenReturn(List.of(failing));
+            assertEquals(1, service.recoverStaleJobs());
+            verify(jobRepository).save(failing);
         }
 
         @Test

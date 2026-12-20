@@ -276,8 +276,9 @@ class JobDispatchClaimIntegrationTest {
         assertThat(workers.startsOf(job)).as("one failed attempt and one that started the worker").isEqualTo(2);
         Document dispatched = stored(kind, job);
         assertThat(dispatched.getString("status")).isEqualTo("DISPATCHED");
-        assertThat(dispatched.get("dispatchedAt")).isNotNull();
-        assertThat(dispatched.get("lastHeartbeat")).isEqualTo(dispatched.get("dispatchedAt"));
+        assertThat(dispatched.getDate("dispatchedAt")).isNotNull();
+        // Confirmed once the worker was started: the heartbeat instant is not earlier than the claim.
+        assertThat(dispatched.getDate("lastHeartbeat")).isAfterOrEqualTo(dispatched.getDate("dispatchedAt"));
     }
 
     @ParameterizedTest(name = "one dispatch failing does not hold back the others · {0}")

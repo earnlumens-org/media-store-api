@@ -216,6 +216,61 @@ class JobDispatchClaimRepositoryIntegrationTest {
                 .containsExactly(job);
     }
 
+    // ── The confirmation ──
+
+    @ParameterizedTest(name = "confirm moves the heartbeat instant and keeps the claim · {0} · {1}")
+    @MethodSource("kindsByStoredId")
+    void confirm_movesTheHeartbeatInstantToWhenTheWorkerWasStarted_andKeepsTheClaim(Kind kind, StoredId storedId) {
+        String job = seed(kind, storedId, "PENDING", 1);
+        LocalDateTime claimedAt = claim(kind, T, job, CLAIMED_AT).orElseThrow();
+        LocalDateTime startedAt = CLAIMED_AT.plusSeconds(200);
+
+        assertThat(confirm(kind, T, job, claimedAt, startedAt)).isTrue();
+
+        Document stored = stored(kind, job);
+        assertThat(stored.getString("status")).isEqualTo("DISPATCHED");
+        assertThat(stored.getDate("dispatchedAt")).isEqualTo(toDate(claimedAt));
+        assertThat(stored.getDate("lastHeartbeat")).isEqualTo(toDate(startedAt.truncatedTo(ChronoUnit.MILLIS)));
+        assertThat(stored.getInteger("retryCount")).isEqualTo(1);
+        assertThat(template.getCollection(kind.collection).countDocuments()).isEqualTo(1);
+        // The watchdog counts from the worker's start, not from the claim.
+        assertThat(staleIds(kind, claimedAt.plusSeconds(120))).doesNotContain(job);
+        assertThat(staleIds(kind, startedAt.plusSeconds(1))).containsExactly(job);
+        // Confirming twice is harmless, and the claim can still be told apart.
+        assertThat(confirm(kind, T, job, claimedAt, startedAt)).isTrue();
+        assertThat(release(kind, T, job, claimedAt)).isTrue();
+    }
+
+    @ParameterizedTest(name = "confirm leaves a job that no longer carries the claim · {0}")
+    @EnumSource(Kind.class)
+    void confirm_leavesAJobThatNoLongerCarriesTheClaim(Kind kind) {
+        String job = seed(kind, StoredId.OBJECT_ID, "PENDING", 0);
+        LocalDateTime claimedAt = claim(kind, T, job, CLAIMED_AT).orElseThrow();
+        LocalDateTime startedAt = CLAIMED_AT.plusSeconds(200);
+        Document claimed = stored(kind, job);
+
+        assertThat(confirm(kind, OTHER_TENANT, job, claimedAt, startedAt)).isFalse();
+        assertThat(confirm(kind, T, job, claimedAt.plusSeconds(5), startedAt)).isFalse();
+        assertThat(confirm(kind, T, job, null, startedAt)).isFalse();
+        assertThat(confirm(kind, T, job, claimedAt, null)).isFalse();
+        assertThat(confirm(kind, T, null, claimedAt, startedAt)).isFalse();
+        assertThat(stored(kind, job)).isEqualTo(claimed);
+
+        // The worker reported in before the dispatch returned: its own heartbeat stands.
+        template.getCollection(kind.collection).updateOne(new Document("_id", new ObjectId(job)),
+                new Document("$set", new Document("status", "PROCESSING").append("lastHeartbeat", toDate(CLAIMED_AT.plusSeconds(30)))));
+        Document running = stored(kind, job);
+        assertThat(confirm(kind, T, job, claimedAt, startedAt)).isFalse();
+        assertThat(stored(kind, job)).isEqualTo(running);
+
+        // Re-queued meanwhile: not resurrected.
+        template.getCollection(kind.collection).updateOne(new Document("_id", new ObjectId(job)),
+                new Document("$set", new Document("status", "PENDING")));
+        Document requeued = stored(kind, job);
+        assertThat(confirm(kind, T, job, claimedAt, startedAt)).isFalse();
+        assertThat(stored(kind, job)).isEqualTo(requeued);
+    }
+
     // ── The release ──
 
     @ParameterizedTest(name = "release gives the claim back at no cost · {0} · {1}")
@@ -302,6 +357,14 @@ class JobDispatchClaimRepositoryIntegrationTest {
                 assertThat(job.getId()).isEqualTo(jobId);
                 return job.getDispatchedAt();
             });
+        };
+    }
+
+    private boolean confirm(Kind kind, String tenant, String jobId, LocalDateTime claimedAt, LocalDateTime startedAt) {
+        return switch (kind) {
+            case TRANSCODING -> transcoding.confirmDispatch(tenant, jobId, claimedAt, startedAt);
+            case MODERATION -> moderation.confirmDispatch(tenant, jobId, claimedAt, startedAt);
+            case THUMBNAIL -> thumbnail.confirmDispatch(tenant, jobId, claimedAt, startedAt);
         };
     }
 

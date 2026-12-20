@@ -26,6 +26,7 @@ import org.springframework.stereotype.Service;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -48,6 +49,20 @@ public class ModerationJobService {
     private final AssetRepository assetRepository;
     private final ModerationConfig config;
     private final ModerationDispatchPort dispatchPort;
+
+    /**
+     * Jobs this instance is dispatching right now: claimed, with the call to
+     * Cloud Run not yet returned. Such a job is DISPATCHED with no heartbeat
+     * from any worker, which is what a silent worker looks like. The watchdog
+     * skips them, or a dispatch slower than the heartbeat timeout — the
+     * instance has no CPU outside requests — would have the job re-queued and
+     * dispatched a second time (EL-CON-001).
+     *
+     * <p>Counted per job id rather than kept as a set: if two threads of this
+     * instance ever tried the same job, the one that lost the claim must not
+     * take the winner's job off the watchdog's list when it returns.
+     */
+    private final ConcurrentHashMap<String, Integer> dispatchesInFlight = new ConcurrentHashMap<>();
     private final TranscodingJobService transcodingJobService;
     private final ThumbnailJobService thumbnailJobService;
     private final ContentVersionService contentVersionService;
@@ -126,14 +141,27 @@ public class ModerationJobService {
      *
      * <p>The claim comes first and is atomic: the job is already DISPATCHED in
      * the database before a worker is started for it, so no other dispatcher
-     * can start a second one (EL-CON-001). Nothing is written after the
-     * dispatch succeeds. If the dispatch fails the claim is given back and the
-     * job is PENDING again for the next cycle, at no cost in retries.
+     * can start a second one (EL-CON-001). If the dispatch fails the claim is
+     * given back and the job is PENDING again for the next cycle, at no cost in
+     * retries. Once it succeeds the claim is confirmed: the worker's heartbeat
+     * timeout counts from that instant.
+     *
+     * <p>While this runs the job is in {@link #dispatchesInFlight}, so the
+     * watchdog of this instance leaves it alone however long the dispatch takes.
      *
      * @return whether this caller dispatched the job; {@code false} when it
      *         was no longer PENDING because another dispatcher claimed it
      */
     private boolean dispatchJob(ModerationJob pending) {
+        dispatchesInFlight.merge(pending.getId(), 1, Integer::sum);
+        try {
+            return claimAndDispatch(pending);
+        } finally {
+            dispatchesInFlight.computeIfPresent(pending.getId(), (id, count) -> count > 1 ? count - 1 : null);
+        }
+    }
+
+    private boolean claimAndDispatch(ModerationJob pending) {
         Optional<ModerationJob> claimed = jobRepository.claimForDispatch(
                 pending.getTenantId(), pending.getId(), LocalDateTime.now());
         if (claimed.isEmpty()) {
@@ -149,10 +177,30 @@ public class ModerationJobService {
             releaseDispatchClaim(job);
             throw e;
         }
+        confirmDispatch(job);
 
         logger.info("Moderation job dispatched: id={}, entry={}, type={}, tenant={}",
                 job.getId(), job.getEntryId(), job.getEntryType(), job.getTenantId());
         return true;
+    }
+
+    /**
+     * The worker has been started: its heartbeat timeout counts from now, not
+     * from the claim. Never throws: the job is dispatched either way, and
+     * without this write the worker just has less time to report in.
+     */
+    private void confirmDispatch(ModerationJob job) {
+        try {
+            if (!jobRepository.confirmDispatch(
+                    job.getTenantId(), job.getId(), job.getDispatchedAt(), LocalDateTime.now())) {
+                logger.info("Moderation job id={}: dispatched, and it no longer carried this claim when the "
+                        + "dispatch returned — its worker has already reported in, or it was re-queued meanwhile",
+                        job.getId());
+            }
+        } catch (RuntimeException e) {
+            logger.warn("Moderation job id={}: dispatched, but the claim could not be confirmed ({}) — "
+                    + "its heartbeat timeout counts from the claim", job.getId(), e.getMessage());
+        }
     }
 
     /**
@@ -213,6 +261,11 @@ public class ModerationJobService {
 
         int recovered = 0;
         for (ModerationJob job : staleJobs) {
+            if (dispatchesInFlight.containsKey(job.getId())) {
+                logger.info("Moderation watchdog: job id={} is being dispatched by this instance — left to its dispatcher",
+                        job.getId());
+                continue;
+            }
             try {
                 handleStaleJob(job);
                 recovered++;

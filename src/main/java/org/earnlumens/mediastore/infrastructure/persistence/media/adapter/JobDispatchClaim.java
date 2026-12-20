@@ -31,6 +31,11 @@ import java.util.Optional;
  * conditional on it, so a dispatcher that fails late cannot undo a claim that
  * someone else has taken since.
  *
+ * <p>Once the worker has been started the claim is confirmed, which moves
+ * {@code lastHeartbeat} to that instant: the worker's heartbeat timeout
+ * counts from when it was started, not from the claim, however long the
+ * dispatch took.
+ *
  * <p>Driver-level on purpose, like {@link ModerationJobRepositoryImpl}: the
  * {@code _id} filter matches both an {@code ObjectId} and a legacy
  * {@code String}.
@@ -89,6 +94,30 @@ final class JobDispatchClaim {
                 Updates.unset("lastHeartbeat"),
                 Updates.set("updatedAt", toStoredDate(mongoTemplate, LocalDateTime.now())));
         return mongoTemplate.getCollection(collection).updateOne(filter, update).getModifiedCount() == 1;
+    }
+
+    /**
+     * The worker has been started: moves {@code lastHeartbeat} to
+     * {@code startedAt}, if and only if the job still carries the claim taken
+     * at {@code claimedAt}. Leaves {@code dispatchedAt}, the claim's identity.
+     *
+     * @return whether the job still carried the claim
+     */
+    static boolean confirm(MongoTemplate mongoTemplate, String collection,
+                           String tenantId, String jobId, LocalDateTime claimedAt, LocalDateTime startedAt) {
+        if (jobId == null || claimedAt == null || startedAt == null) {
+            return false;
+        }
+        Date at = toStoredDate(mongoTemplate, startedAt);
+        Bson filter = Filters.and(
+                ModerationJobRepositoryImpl.idFilter(jobId),
+                Filters.eq("tenantId", tenantId),
+                Filters.eq("status", DISPATCHED),
+                Filters.eq("dispatchedAt", toStoredDate(mongoTemplate, claimedAt)));
+        Bson update = Updates.combine(
+                Updates.set("lastHeartbeat", at),
+                Updates.set("updatedAt", at));
+        return mongoTemplate.getCollection(collection).updateOne(filter, update).getMatchedCount() == 1;
     }
 
     /**

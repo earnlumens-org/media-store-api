@@ -101,4 +101,9 @@ public class TranscodingJobRepositoryImpl implements TranscodingJobRepository {
     public boolean releaseDispatchClaim(String tenantId, String jobId, LocalDateTime claimedAt) {
         return JobDispatchClaim.release(mongoTemplate, COLLECTION, tenantId, jobId, claimedAt);
     }
+
+    @Override
+    public boolean confirmDispatch(String tenantId, String jobId, LocalDateTime claimedAt, LocalDateTime startedAt) {
+        return JobDispatchClaim.confirm(mongoTemplate, COLLECTION, tenantId, jobId, claimedAt, startedAt);
+    }
 }
