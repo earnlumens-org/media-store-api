@@ -64,7 +64,8 @@ class OrderRepositoryImplIntegrationTest {
         new CoreIndexMigration(template).run(null);
         OrderMongoRepository mongoRepository =
                 new MongoRepositoryFactory(template).getRepository(OrderMongoRepository.class);
-        repository = new OrderRepositoryImpl(mongoRepository, new OrderMapperImpl(), template);
+        repository = new OrderRepositoryImpl(mongoRepository, new OrderMapperImpl(), template,
+                new org.earnlumens.mediastore.infrastructure.persistence.payment.CompletedOrderClosing(template, 60));
     }
 
     @AfterEach

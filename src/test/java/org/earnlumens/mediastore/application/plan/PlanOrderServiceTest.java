@@ -61,7 +61,8 @@ class PlanOrderServiceTest {
         planApplyClient = mock(PlanApplyClient.class);
         service = new PlanOrderService(repository, mongoTemplate, tenantConfigService,
                 billingRepo, stellarTxService, new StellarConfig(), platformConfig,
-                priceService, planApplyClient);
+                priceService, planApplyClient,
+                mock(org.earnlumens.mediastore.infrastructure.persistence.payment.CompletedOrderClosing.class));
     }
 
     private TenantReadModel activeTenant(String owner) {
