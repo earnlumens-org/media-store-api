@@ -1,6 +1,9 @@
 package org.earnlumens.mediastore.application.plan;
 
+import org.earnlumens.mediastore.application.payment.PaymentService;
 import org.earnlumens.mediastore.application.payment.StellarTransactionService;
+import org.earnlumens.mediastore.domain.media.exception.OrderClosingUnavailableException;
+import org.earnlumens.mediastore.domain.media.exception.TxHashAlreadyConsumedException;
 import org.earnlumens.mediastore.domain.media.model.Order;
 import org.earnlumens.mediastore.domain.media.model.OrderStatus;
 import org.earnlumens.mediastore.domain.media.model.PaymentSplit;
@@ -11,6 +14,8 @@ import org.earnlumens.mediastore.infrastructure.config.PlatformConfig;
 import org.earnlumens.mediastore.infrastructure.config.StellarConfig;
 import org.earnlumens.mediastore.infrastructure.external.admin.PlanApplyClient;
 import org.earnlumens.mediastore.infrastructure.external.pricing.XlmUsdPriceService;
+import org.earnlumens.mediastore.infrastructure.persistence.payment.CompletedOrderClosing;
+import org.earnlumens.mediastore.infrastructure.persistence.payment.CompletedTxHashIndex;
 import org.earnlumens.mediastore.infrastructure.persistence.plan.PlanOrderDocument;
 import org.earnlumens.mediastore.infrastructure.persistence.plan.PlanOrderMongoRepository;
 import org.earnlumens.mediastore.infrastructure.tenant.read.TenantConfigService;
@@ -85,6 +90,7 @@ public class PlanOrderService {
     private final PlatformConfig platformConfig;
     private final XlmUsdPriceService xlmUsdPriceService;
     private final PlanApplyClient planApplyClient;
+    private final CompletedOrderClosing completedOrderClosing;
 
     public PlanOrderService(PlanOrderMongoRepository repository,
                             MongoTemplate mongoTemplate,
@@ -94,7 +100,8 @@ public class PlanOrderService {
                             StellarConfig stellarConfig,
                             PlatformConfig platformConfig,
                             XlmUsdPriceService xlmUsdPriceService,
-                            PlanApplyClient planApplyClient) {
+                            PlanApplyClient planApplyClient,
+                            CompletedOrderClosing completedOrderClosing) {
         this.repository = repository;
         this.mongoTemplate = mongoTemplate;
         this.tenantConfigService = tenantConfigService;
@@ -104,6 +111,7 @@ public class PlanOrderService {
         this.platformConfig = platformConfig;
         this.xlmUsdPriceService = xlmUsdPriceService;
         this.planApplyClient = planApplyClient;
+        this.completedOrderClosing = completedOrderClosing;
     }
 
     // ------------------------------------------------------------------ prepare
@@ -210,7 +218,8 @@ public class PlanOrderService {
         String txHash = order.getStellarTxHash();
 
         // 3. Anti-replay: one tx hash pays for a plan at most once.
-        if (repository.existsByStatusAndStellarTxHashAndIdNot(OrderStatus.COMPLETED.name(), txHash, orderId)) {
+        if (repository.existsByStatusAndStellarTxHashAndIdNot(OrderStatus.COMPLETED.name(),
+                CompletedTxHashIndex.canonical(txHash), orderId)) {
             transition(orderId, OrderStatus.PROCESSING, OrderStatus.FAILED);
             logger.error("Plan order replay blocked: txHash={} already consumed (orderId={})", txHash, orderId);
             throw new IllegalStateException("Transaction hash already used by a completed order");
@@ -231,8 +240,23 @@ public class PlanOrderService {
         }
 
         // 5. CAS PROCESSING → COMPLETED, then hand off to admin-api (best effort —
-        // the sweep is the safety net; the money is already on-chain).
-        PlanOrderDocument completed = completeOrder(orderId, OrderStatus.PROCESSING);
+        // the sweep is the safety net; the money is already on-chain). The same
+        // write enforces that the tx hash pays for a single COMPLETED plan order.
+        final PlanOrderDocument completed;
+        try {
+            completed = completeOrder(orderId, OrderStatus.PROCESSING, txHash);
+        } catch (TxHashAlreadyConsumedException e) {
+            transition(orderId, OrderStatus.PROCESSING, OrderStatus.FAILED);
+            logger.error("{} — plan order replay blocked at completion: txHash={} already backs another "
+                    + "COMPLETED plan order (orderId={})", PaymentService.TX_HASH_CONSUMED_MARKER, txHash, orderId);
+            throw new IllegalStateException("Transaction hash already used by a completed order");
+        } catch (OrderClosingUnavailableException e) {
+            // Confirmed on-chain but not completable right now: the order stays
+            // PROCESSING and the next prepare reconciles it.
+            logger.error("{} — plan payment confirmed on-chain but not completed: orderId={}, txHash={}: {}",
+                    PaymentService.CLOSING_UNAVAILABLE_MARKER, orderId, txHash, e.getMessage());
+            return toStatusResponse(order);
+        }
         if (completed == null) {
             throw new IllegalStateException("Order state changed concurrently during completion");
         }
@@ -286,7 +310,25 @@ public class PlanOrderService {
             } else { // PROCESSING — reconcile against the chain before deciding.
                 if (existing.getStellarTxHash() != null
                         && stellarTxService.verifyTransactionOnChain(existing.getStellarTxHash(), toFacade(existing))) {
-                    PlanOrderDocument completed = completeOrder(existing.getId(), OrderStatus.PROCESSING);
+                    final PlanOrderDocument completed;
+                    try {
+                        completed = completeOrder(existing.getId(), OrderStatus.PROCESSING,
+                                existing.getStellarTxHash());
+                    } catch (TxHashAlreadyConsumedException e) {
+                        // This payment already paid for a plan once: the order is
+                        // closed without effect and a new purchase may proceed.
+                        logger.error("{} — plan order reconciliation: txHash={} already backs another "
+                                + "COMPLETED plan order — expiring orderId={}",
+                                PaymentService.TX_HASH_CONSUMED_MARKER, existing.getStellarTxHash(), existing.getId());
+                        transition(existing.getId(), OrderStatus.PROCESSING, OrderStatus.EXPIRED);
+                        continue;
+                    } catch (OrderClosingUnavailableException e) {
+                        // Paid on-chain, not completed yet: never open a second purchase.
+                        logger.error("{} — plan order reconciliation: payment confirmed on-chain but not "
+                                + "completed: orderId={}: {}", PaymentService.CLOSING_UNAVAILABLE_MARKER,
+                                existing.getId(), e.getMessage());
+                        throw new IllegalStateException("PAYMENT_IN_PROGRESS");
+                    }
                     if (completed != null) {
                         logger.warn("Plan order reconciliation: recovered confirmed payment orderId={}", existing.getId());
                         notifyApply(existing.getId());
@@ -347,12 +389,21 @@ public class PlanOrderService {
         mongoTemplate.findAndModify(q, new Update().set("status", to.name()), RETURN_NEW, PlanOrderDocument.class);
     }
 
-    private PlanOrderDocument completeOrder(String orderId, OrderStatus from) {
+    /**
+     * Completes the order through the one write that enforces hash uniqueness
+     * (EL-PAY-001); the hash is stored in its canonical form.
+     *
+     * @return the completed order, or {@code null} when it was no longer in {@code from}
+     */
+    private PlanOrderDocument completeOrder(String orderId, OrderStatus from, String txHash) {
         Query q = Query.query(Criteria.where("_id").is(orderId).and("status").is(from.name()));
         Update u = new Update()
                 .set("status", OrderStatus.COMPLETED.name())
+                .set("stellarTxHash", CompletedTxHashIndex.canonical(txHash))
                 .set("completedAt", LocalDateTime.now(ZoneOffset.UTC));
-        return mongoTemplate.findAndModify(q, u, RETURN_NEW, PlanOrderDocument.class);
+        return completedOrderClosing
+                .complete(CompletedTxHashIndex.PLAN_ORDERS, orderId, q, u, PlanOrderDocument.class)
+                .orElse(null);
     }
 
     private void notifyApply(String orderId) {

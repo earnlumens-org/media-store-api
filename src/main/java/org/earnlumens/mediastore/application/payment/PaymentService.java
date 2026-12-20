@@ -7,6 +7,8 @@ import org.earnlumens.mediastore.domain.media.dto.request.PrepareTipRequest;
 import org.earnlumens.mediastore.domain.media.dto.request.SubmitPaymentRequest;
 import org.earnlumens.mediastore.domain.media.dto.response.PreparePaymentResponse;
 import org.earnlumens.mediastore.domain.media.dto.response.SubmitPaymentResponse;
+import org.earnlumens.mediastore.domain.media.exception.OrderClosingUnavailableException;
+import org.earnlumens.mediastore.domain.media.exception.TxHashAlreadyConsumedException;
 import org.earnlumens.mediastore.domain.media.model.*;
 import org.earnlumens.mediastore.domain.media.repository.CollectionRepository;
 import org.earnlumens.mediastore.domain.media.repository.EntitlementRepository;
@@ -87,6 +89,12 @@ public class PaymentService {
      * the watchdog never races a live submission.
      */
     static final long RECONCILE_GRACE_SECONDS = 120L;
+
+    /** Stable log marker: a completion was refused because the tx hash already backs a COMPLETED order. */
+    public static final String TX_HASH_CONSUMED_MARKER = "TX_HASH_ALREADY_CONSUMED";
+
+    /** Stable log marker: a confirmed payment could not be completed (uniqueness guarantee not in place). */
+    public static final String CLOSING_UNAVAILABLE_MARKER = "ORDER_CLOSING_UNAVAILABLE";
 
     private final EntryRepository entryRepository;
     private final CollectionRepository collectionRepository;
@@ -803,10 +811,11 @@ public class PaymentService {
                     if (outcome == ReconcileOutcome.COMPLETED) {
                         throw new IllegalStateException("Content already purchased");
                     }
-                    if (outcome == ReconcileOutcome.IN_FLIGHT) {
+                    if (outcome == ReconcileOutcome.IN_FLIGHT || outcome == ReconcileOutcome.CLOSING_UNAVAILABLE) {
                         // A submit may still be running (or the tx may still land
-                        // within its timebounds). Creating a new order now is the
-                        // double-payment path — block until the window resolves.
+                        // within its timebounds), or the payment is confirmed but
+                        // cannot be completed yet. Creating a new order now is the
+                        // double-payment path — block until it resolves.
                         throw new IllegalStateException("PAYMENT_IN_PROGRESS");
                     }
                     // FINALIZED_NOT_ON_CHAIN — order expired, a new purchase may proceed.
@@ -815,6 +824,10 @@ public class PaymentService {
                     ReconcileOutcome outcome = reconcileOrder(existing);
                     if (outcome == ReconcileOutcome.COMPLETED) {
                         throw new IllegalStateException("Content already purchased");
+                    }
+                    if (outcome == ReconcileOutcome.CLOSING_UNAVAILABLE) {
+                        // Paid on-chain, not completed yet: never recycle it into a new purchase.
+                        throw new IllegalStateException("PAYMENT_IN_PROGRESS");
                     }
                     if (outcome == ReconcileOutcome.IN_FLIGHT) {
                         // Definitive Horizon rejection + not on-chain right now: allow an
@@ -939,11 +952,29 @@ public class PaymentService {
         }
 
         // 6. Atomic CAS PROCESSING → COMPLETED. If another thread already moved
-        // the state, do NOT create a second entitlement.
-        Order completed = orderRepository.tryComplete(tenantId, orderId, expectedTxHash,
-                        LocalDateTime.now(ZoneOffset.UTC))
-                .orElseThrow(() -> new IllegalStateException(
-                        "Order state changed concurrently during completion (orderId=" + orderId + ")"));
+        // the state, do NOT create a second entitlement. The same write
+        // enforces that the tx hash backs a single COMPLETED order: the
+        // check in lockAndVerify is check-then-act, this one is not.
+        final Order completed;
+        try {
+            completed = orderRepository.tryComplete(tenantId, orderId, expectedTxHash,
+                            LocalDateTime.now(ZoneOffset.UTC))
+                    .orElseThrow(() -> new IllegalStateException(
+                            "Order state changed concurrently during completion (orderId=" + orderId + ")"));
+        } catch (TxHashAlreadyConsumedException e) {
+            failOrder(tenantId, orderId);
+            logger.error("{} — replay blocked at completion: txHash={} already backs another COMPLETED "
+                    + "order (orderId={})", TX_HASH_CONSUMED_MARKER, expectedTxHash, orderId);
+            throw new IllegalStateException("Transaction hash already used by a completed order");
+        } catch (OrderClosingUnavailableException e) {
+            // Confirmed on-chain but not completable right now. The order stays
+            // PROCESSING — never FAILED — and reconciliation completes it.
+            logger.error("{} — payment confirmed on-chain but not completed, left to reconciliation: "
+                    + "orderId={}, txHash={}: {}", CLOSING_UNAVAILABLE_MARKER, orderId, expectedTxHash,
+                    e.getMessage());
+            return new SubmitPaymentResponse(orderId, expectedTxHash, OrderStatus.PROCESSING.name(),
+                    order.getEntryId(), order.getCollectionId());
+        }
 
         // 7. Expire all other PENDING orders for this buyer (single atomic bulk update).
         // A successful submission changes the buyer's on-chain sequence number,
@@ -1055,7 +1086,13 @@ public class PaymentService {
         /** Not on-chain (yet) and the tx window is still open — no verdict possible. */
         IN_FLIGHT,
         /** Window closed without the tx ever landing — order finalized as EXPIRED. */
-        FINALIZED_NOT_ON_CHAIN
+        FINALIZED_NOT_ON_CHAIN,
+        /**
+         * Confirmed on-chain, but orders cannot be completed right now (the
+         * uniqueness guarantee is not in place). The order is untouched and
+         * must not be recycled: the next cycle retries.
+         */
+        CLOSING_UNAVAILABLE
     }
 
     /**
@@ -1089,8 +1126,21 @@ public class PaymentService {
                 orderRepository.tryTransitionStatus(tenantId, orderId, status, OrderStatus.EXPIRED);
                 return ReconcileOutcome.FINALIZED_NOT_ON_CHAIN;
             }
-            Optional<Order> completed = orderRepository.tryCompleteFrom(
-                    tenantId, orderId, status, txHash, now);
+            final Optional<Order> completed;
+            try {
+                completed = orderRepository.tryCompleteFrom(tenantId, orderId, status, txHash, now);
+            } catch (TxHashAlreadyConsumedException e) {
+                // Lost the race the check above cannot see: the database refused.
+                logger.error("{} — reconciliation: txHash={} already backs another COMPLETED order — "
+                        + "expiring orderId={}", TX_HASH_CONSUMED_MARKER, txHash, orderId);
+                orderRepository.tryTransitionStatus(tenantId, orderId, status, OrderStatus.EXPIRED);
+                return ReconcileOutcome.FINALIZED_NOT_ON_CHAIN;
+            } catch (OrderClosingUnavailableException e) {
+                logger.error("{} — reconciliation: payment confirmed on-chain but not completed, "
+                        + "will retry: orderId={}, txHash={}: {}", CLOSING_UNAVAILABLE_MARKER, orderId,
+                        txHash, e.getMessage());
+                return ReconcileOutcome.CLOSING_UNAVAILABLE;
+            }
             if (completed.isPresent()) {
                 logger.warn("Reconciliation: recovered confirmed on-chain payment — orderId={}, txHash={}, "
                         + "previousStatus={}", orderId, txHash, status);

@@ -55,6 +55,8 @@ public interface OrderRepository {
      * Atomically completes an order: PROCESSING → COMPLETED, setting the
      * verified Stellar tx hash and completion timestamp.
      *
+     * <p>Same guarantees and exceptions as {@link #tryCompleteFrom}.
+     *
      * @return the completed order, or empty if the order was no longer PROCESSING
      */
     Optional<Order> tryComplete(String tenantId, String orderId, String stellarTxHash,
@@ -65,7 +67,16 @@ public interface OrderRepository {
      * (PROCESSING or FAILED) — used by payment reconciliation when an order's
      * tx is found confirmed on-chain after a crash or a premature failure.
      *
+     * <p>The write that completes the order is also the one that enforces
+     * that a Stellar tx hash backs at most one COMPLETED order: the database
+     * rejects it when another COMPLETED order holds the hash. The hash is
+     * stored in its canonical (lowercase) form.
+     *
      * @return the completed order, or empty if the current status did not match {@code expected}
+     * @throws org.earnlumens.mediastore.domain.media.exception.TxHashAlreadyConsumedException
+     *         another COMPLETED order holds the hash; this order keeps its status
+     * @throws org.earnlumens.mediastore.domain.media.exception.OrderClosingUnavailableException
+     *         the uniqueness guarantee is not in place; nothing was written
      */
     Optional<Order> tryCompleteFrom(String tenantId, String orderId, OrderStatus expected,
                                     String stellarTxHash, LocalDateTime completedAt);

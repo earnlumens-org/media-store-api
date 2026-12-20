@@ -7,6 +7,8 @@ import org.earnlumens.mediastore.domain.media.repository.OrderRepository;
 import org.earnlumens.mediastore.infrastructure.persistence.media.entity.OrderEntity;
 import org.earnlumens.mediastore.infrastructure.persistence.media.mapper.OrderMapper;
 import org.earnlumens.mediastore.infrastructure.persistence.media.repository.OrderMongoRepository;
+import org.earnlumens.mediastore.infrastructure.persistence.payment.CompletedOrderClosing;
+import org.earnlumens.mediastore.infrastructure.persistence.payment.CompletedTxHashIndex;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
@@ -29,13 +31,16 @@ public class OrderRepositoryImpl implements OrderRepository {
     private final OrderMongoRepository orderMongoRepository;
     private final OrderMapper orderMapper;
     private final MongoTemplate mongoTemplate;
+    private final CompletedOrderClosing completedOrderClosing;
 
     public OrderRepositoryImpl(OrderMongoRepository orderMongoRepository,
                                OrderMapper orderMapper,
-                               MongoTemplate mongoTemplate) {
+                               MongoTemplate mongoTemplate,
+                               CompletedOrderClosing completedOrderClosing) {
         this.orderMongoRepository = orderMongoRepository;
         this.orderMapper = orderMapper;
         this.mongoTemplate = mongoTemplate;
+        this.completedOrderClosing = completedOrderClosing;
     }
 
     @Override
@@ -131,10 +136,13 @@ public class OrderRepositoryImpl implements OrderRepository {
                 .and("status").is(expected.name()));
         Update update = new Update()
                 .set("status", OrderStatus.COMPLETED.name())
-                .set("stellarTxHash", stellarTxHash)
+                .set("stellarTxHash", CompletedTxHashIndex.canonical(stellarTxHash))
                 .set("completedAt", completedAt);
-        OrderEntity updated = mongoTemplate.findAndModify(query, update, RETURN_NEW, OrderEntity.class);
-        return Optional.ofNullable(updated).map(orderMapper::toModel);
+        // Not a plain findAndModify: the completion goes through the one
+        // write that enforces hash uniqueness (EL-PAY-001).
+        return completedOrderClosing
+                .complete(CompletedTxHashIndex.ORDERS, orderId, query, update, OrderEntity.class)
+                .map(orderMapper::toModel);
     }
 
     @Override
@@ -151,7 +159,7 @@ public class OrderRepositoryImpl implements OrderRepository {
     @Override
     public boolean existsCompletedByStellarTxHashExcludingOrder(String stellarTxHash, String excludeOrderId) {
         return orderMongoRepository.existsByStellarTxHashAndStatusAndIdNot(
-                stellarTxHash, OrderStatus.COMPLETED.name(), excludeOrderId);
+                CompletedTxHashIndex.canonical(stellarTxHash), OrderStatus.COMPLETED.name(), excludeOrderId);
     }
 
     @Override
