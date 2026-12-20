@@ -4,9 +4,11 @@ import org.earnlumens.mediastore.domain.media.model.ThumbnailJob;
 import org.earnlumens.mediastore.domain.media.model.ThumbnailJobKind;
 import org.earnlumens.mediastore.domain.media.model.ThumbnailJobStatus;
 import org.earnlumens.mediastore.domain.media.repository.ThumbnailJobRepository;
+import org.earnlumens.mediastore.infrastructure.persistence.media.entity.ThumbnailJobEntity;
 import org.earnlumens.mediastore.infrastructure.persistence.media.mapper.ThumbnailJobMapper;
 import org.earnlumens.mediastore.infrastructure.persistence.media.repository.ThumbnailJobMongoRepository;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.stereotype.Repository;
 
 import java.time.LocalDateTime;
@@ -16,13 +18,18 @@ import java.util.Optional;
 @Repository
 public class ThumbnailJobRepositoryImpl implements ThumbnailJobRepository {
 
+    static final String COLLECTION = "thumbnail_jobs";
+
     private final ThumbnailJobMongoRepository mongoRepository;
     private final ThumbnailJobMapper mapper;
+    private final MongoTemplate mongoTemplate;
 
     public ThumbnailJobRepositoryImpl(ThumbnailJobMongoRepository mongoRepository,
-                                      ThumbnailJobMapper mapper) {
+                                      ThumbnailJobMapper mapper,
+                                      MongoTemplate mongoTemplate) {
         this.mongoRepository = mongoRepository;
         this.mapper = mapper;
+        this.mongoTemplate = mongoTemplate;
     }
 
     @Override
@@ -60,5 +67,22 @@ public class ThumbnailJobRepositoryImpl implements ThumbnailJobRepository {
             String tenantId, String ownerId, ThumbnailJobKind kind) {
         return mongoRepository.findActiveByTenantIdAndOwnerIdAndKind(tenantId, ownerId, kind.name())
                 .map(mapper::toModel);
+    }
+
+    @Override
+    public Optional<ThumbnailJob> claimForDispatch(String tenantId, String jobId, LocalDateTime claimedAt) {
+        return JobDispatchClaim.claim(mongoTemplate, COLLECTION, tenantId, jobId, claimedAt)
+                .map(doc -> mongoTemplate.getConverter().read(ThumbnailJobEntity.class, doc))
+                .map(mapper::toModel);
+    }
+
+    @Override
+    public boolean releaseDispatchClaim(String tenantId, String jobId, LocalDateTime claimedAt) {
+        return JobDispatchClaim.release(mongoTemplate, COLLECTION, tenantId, jobId, claimedAt);
+    }
+
+    @Override
+    public boolean confirmDispatch(String tenantId, String jobId, LocalDateTime claimedAt, LocalDateTime startedAt) {
+        return JobDispatchClaim.confirm(mongoTemplate, COLLECTION, tenantId, jobId, claimedAt, startedAt);
     }
 }
