@@ -122,8 +122,9 @@ public class ThumbnailJobService {
         int dispatched = 0;
         for (ThumbnailJob job : pending) {
             try {
-                dispatchJob(job);
-                dispatched++;
+                if (dispatchJob(job)) {
+                    dispatched++;
+                }
             } catch (Exception e) {
                 logger.error("Failed to dispatch thumbnail job id={}, owner={}: {}",
                         job.getId(), job.getOwnerId(), e.getMessage(), e);
@@ -136,16 +137,57 @@ public class ThumbnailJobService {
         return dispatched;
     }
 
-    private void dispatchJob(ThumbnailJob job) {
-        dispatchPort.dispatch(job);
+    /**
+     * Claims a single job and dispatches it to the Cloud Run worker.
+     *
+     * <p>The claim comes first and is atomic: the job is already DISPATCHED in
+     * the database before a worker is started for it, so no other dispatcher
+     * can start a second one (EL-CON-001). Nothing is written after the
+     * dispatch succeeds. If the dispatch fails the claim is given back and the
+     * job is PENDING again for the next cycle, at no cost in retries.
+     *
+     * @return whether this caller dispatched the job; {@code false} when it
+     *         was no longer PENDING because another dispatcher claimed it
+     */
+    private boolean dispatchJob(ThumbnailJob pending) {
+        Optional<ThumbnailJob> claimed = jobRepository.claimForDispatch(
+                pending.getTenantId(), pending.getId(), LocalDateTime.now());
+        if (claimed.isEmpty()) {
+            logger.info("Thumbnail job id={} is no longer PENDING — already claimed, not dispatching",
+                    pending.getId());
+            return false;
+        }
 
-        job.setStatus(ThumbnailJobStatus.DISPATCHED);
-        job.setDispatchedAt(LocalDateTime.now());
-        job.setLastHeartbeat(LocalDateTime.now());
-        jobRepository.save(job);
+        ThumbnailJob job = claimed.get();
+        try {
+            dispatchPort.dispatch(job);
+        } catch (RuntimeException e) {
+            releaseDispatchClaim(job);
+            throw e;
+        }
 
         logger.info("thumbnail dispatched: id={}, owner={}, kind={}, tenant={}",
                 job.getId(), job.getOwnerId(), job.getKind(), job.getTenantId());
+        return true;
+    }
+
+    /**
+     * Gives back the claim of a job whose dispatch failed. Never throws: the
+     * dispatch failure is the error to report. A claim that cannot be given
+     * back leaves the job DISPATCHED with no worker; the watchdog recovers it
+     * after the heartbeat timeout.
+     */
+    private void releaseDispatchClaim(ThumbnailJob job) {
+        try {
+            if (!jobRepository.releaseDispatchClaim(job.getTenantId(), job.getId(), job.getDispatchedAt())) {
+                logger.warn("Thumbnail job id={}: dispatch failed and its claim was no longer held — left as is",
+                        job.getId());
+            }
+        } catch (RuntimeException e) {
+            logger.error("Thumbnail job id={}: dispatch failed and its claim could not be released ({}) — "
+                            + "the watchdog recovers it after the heartbeat timeout",
+                    job.getId(), e.getMessage());
+        }
     }
 
     // ─── Heartbeat ────────────────────────────────────────────────────

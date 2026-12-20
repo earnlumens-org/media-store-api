@@ -102,8 +102,9 @@ public class ModerationJobService {
         CompletableFuture<?>[] futures = pending.stream()
                 .map(job -> CompletableFuture.runAsync(() -> {
                     try {
-                        dispatchJob(job);
-                        dispatched.incrementAndGet();
+                        if (dispatchJob(job)) {
+                            dispatched.incrementAndGet();
+                        }
                     } catch (Exception e) {
                         logger.error("Failed to dispatch moderation job id={}, entry={}: {}",
                                 job.getId(), job.getEntryId(), e.getMessage(), e);
@@ -120,16 +121,57 @@ public class ModerationJobService {
         return count;
     }
 
-    private void dispatchJob(ModerationJob job) {
-        dispatchPort.dispatch(job);
+    /**
+     * Claims a single job and dispatches it to the Cloud Run worker.
+     *
+     * <p>The claim comes first and is atomic: the job is already DISPATCHED in
+     * the database before a worker is started for it, so no other dispatcher
+     * can start a second one (EL-CON-001). Nothing is written after the
+     * dispatch succeeds. If the dispatch fails the claim is given back and the
+     * job is PENDING again for the next cycle, at no cost in retries.
+     *
+     * @return whether this caller dispatched the job; {@code false} when it
+     *         was no longer PENDING because another dispatcher claimed it
+     */
+    private boolean dispatchJob(ModerationJob pending) {
+        Optional<ModerationJob> claimed = jobRepository.claimForDispatch(
+                pending.getTenantId(), pending.getId(), LocalDateTime.now());
+        if (claimed.isEmpty()) {
+            logger.info("Moderation job id={} is no longer PENDING — already claimed, not dispatching",
+                    pending.getId());
+            return false;
+        }
 
-        job.setStatus(ModerationJobStatus.DISPATCHED);
-        job.setDispatchedAt(LocalDateTime.now());
-        job.setLastHeartbeat(LocalDateTime.now());
-        jobRepository.save(job);
+        ModerationJob job = claimed.get();
+        try {
+            dispatchPort.dispatch(job);
+        } catch (RuntimeException e) {
+            releaseDispatchClaim(job);
+            throw e;
+        }
 
         logger.info("Moderation job dispatched: id={}, entry={}, type={}, tenant={}",
                 job.getId(), job.getEntryId(), job.getEntryType(), job.getTenantId());
+        return true;
+    }
+
+    /**
+     * Gives back the claim of a job whose dispatch failed. Never throws: the
+     * dispatch failure is the error to report. A claim that cannot be given
+     * back leaves the job DISPATCHED with no worker; the watchdog recovers it
+     * after the heartbeat timeout.
+     */
+    private void releaseDispatchClaim(ModerationJob job) {
+        try {
+            if (!jobRepository.releaseDispatchClaim(job.getTenantId(), job.getId(), job.getDispatchedAt())) {
+                logger.warn("Moderation job id={}: dispatch failed and its claim was no longer held — left as is",
+                        job.getId());
+            }
+        } catch (RuntimeException e) {
+            logger.error("Moderation job id={}: dispatch failed and its claim could not be released ({}) — "
+                            + "the watchdog recovers it after the heartbeat timeout",
+                    job.getId(), e.getMessage());
+        }
     }
 
     // ─── Heartbeat (called by ModerationCallbackController) ────

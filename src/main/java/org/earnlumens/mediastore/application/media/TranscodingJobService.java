@@ -95,8 +95,9 @@ public class TranscodingJobService {
         int dispatched = 0;
         for (TranscodingJob job : pending) {
             try {
-                dispatchJob(job);
-                dispatched++;
+                if (dispatchJob(job)) {
+                    dispatched++;
+                }
             } catch (Exception e) {
                 logger.error("Failed to dispatch job id={}, asset={}: {}",
                         job.getId(), job.getAssetId(), e.getMessage(), e);
@@ -110,18 +111,56 @@ public class TranscodingJobService {
     }
 
     /**
-     * Dispatches a single job to the Cloud Run worker and updates its status.
+     * Claims a single job and dispatches it to the Cloud Run worker.
+     *
+     * <p>The claim comes first and is atomic: the job is already DISPATCHED in
+     * the database before a worker is started for it, so no other dispatcher
+     * can start a second one (EL-CON-001). Nothing is written after the
+     * dispatch succeeds. If the dispatch fails the claim is given back and the
+     * job is PENDING again for the next cycle, at no cost in retries.
+     *
+     * @return whether this caller dispatched the job; {@code false} when it
+     *         was no longer PENDING because another dispatcher claimed it
      */
-    private void dispatchJob(TranscodingJob job) {
-        dispatchPort.dispatch(job);
+    private boolean dispatchJob(TranscodingJob pending) {
+        Optional<TranscodingJob> claimed = jobRepository.claimForDispatch(
+                pending.getTenantId(), pending.getId(), LocalDateTime.now());
+        if (claimed.isEmpty()) {
+            logger.info("Transcoding job id={} is no longer PENDING — already claimed, not dispatching",
+                    pending.getId());
+            return false;
+        }
 
-        job.setStatus(TranscodingJobStatus.DISPATCHED);
-        job.setDispatchedAt(LocalDateTime.now());
-        job.setLastHeartbeat(LocalDateTime.now());
-        jobRepository.save(job);
+        TranscodingJob job = claimed.get();
+        try {
+            dispatchPort.dispatch(job);
+        } catch (RuntimeException e) {
+            releaseDispatchClaim(job);
+            throw e;
+        }
 
         logger.info("Job dispatched: id={}, asset={}, entry={}, tenant={}",
                 job.getId(), job.getAssetId(), job.getEntryId(), job.getTenantId());
+        return true;
+    }
+
+    /**
+     * Gives back the claim of a job whose dispatch failed. Never throws: the
+     * dispatch failure is the error to report. A claim that cannot be given
+     * back leaves the job DISPATCHED with no worker; the watchdog recovers it
+     * after the heartbeat timeout.
+     */
+    private void releaseDispatchClaim(TranscodingJob job) {
+        try {
+            if (!jobRepository.releaseDispatchClaim(job.getTenantId(), job.getId(), job.getDispatchedAt())) {
+                logger.warn("Transcoding job id={}: dispatch failed and its claim was no longer held — left as is",
+                        job.getId());
+            }
+        } catch (RuntimeException e) {
+            logger.error("Transcoding job id={}: dispatch failed and its claim could not be released ({}) — "
+                            + "the watchdog recovers it after the heartbeat timeout",
+                    job.getId(), e.getMessage());
+        }
     }
 
     // ─── Heartbeat (called by TranscodingCallbackController) ───

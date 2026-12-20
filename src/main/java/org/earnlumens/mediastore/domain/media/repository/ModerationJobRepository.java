@@ -29,6 +29,25 @@ public interface ModerationJobRepository {
     List<ModerationJob> findAllStaleJobs(LocalDateTime heartbeatBefore, int limit);
 
     /**
+     * Atomically claims a PENDING job for dispatch: {@code PENDING → DISPATCHED}
+     * in one conditional write, stamping {@code dispatchedAt} and
+     * {@code lastHeartbeat} with {@code claimedAt}. Of several dispatchers
+     * looking at the same job, exactly one gets it.
+     *
+     * @return the job as stored after the claim, or empty if it was no longer PENDING
+     */
+    Optional<ModerationJob> claimForDispatch(String tenantId, String jobId, LocalDateTime claimedAt);
+
+    /**
+     * Gives back a claim whose dispatch failed: {@code DISPATCHED → PENDING},
+     * only if the job still carries the claim taken at {@code claimedAt}.
+     * Does not count as a retry.
+     *
+     * @return whether the claim was given back
+     */
+    boolean releaseDispatchClaim(String tenantId, String jobId, LocalDateTime claimedAt);
+
+    /**
      * Atomically moves a still-active job to {@code COMPLETED} and returns
      * whether this caller won. Active = not {@code COMPLETED}/{@code DEAD} and
      * not a cancelled {@code FAILED} (one with {@code completedAt}). Two

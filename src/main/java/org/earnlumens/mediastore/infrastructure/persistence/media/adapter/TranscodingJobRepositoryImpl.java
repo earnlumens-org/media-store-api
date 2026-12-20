@@ -3,9 +3,11 @@ package org.earnlumens.mediastore.infrastructure.persistence.media.adapter;
 import org.earnlumens.mediastore.domain.media.model.TranscodingJob;
 import org.earnlumens.mediastore.domain.media.model.TranscodingJobStatus;
 import org.earnlumens.mediastore.domain.media.repository.TranscodingJobRepository;
+import org.earnlumens.mediastore.infrastructure.persistence.media.entity.TranscodingJobEntity;
 import org.earnlumens.mediastore.infrastructure.persistence.media.mapper.TranscodingJobMapper;
 import org.earnlumens.mediastore.infrastructure.persistence.media.repository.TranscodingJobMongoRepository;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.stereotype.Repository;
 
 import java.time.LocalDateTime;
@@ -15,13 +17,18 @@ import java.util.Optional;
 @Repository
 public class TranscodingJobRepositoryImpl implements TranscodingJobRepository {
 
+    static final String COLLECTION = "transcoding_jobs";
+
     private final TranscodingJobMongoRepository mongoRepository;
     private final TranscodingJobMapper mapper;
+    private final MongoTemplate mongoTemplate;
 
     public TranscodingJobRepositoryImpl(TranscodingJobMongoRepository mongoRepository,
-                                        TranscodingJobMapper mapper) {
+                                        TranscodingJobMapper mapper,
+                                        MongoTemplate mongoTemplate) {
         this.mongoRepository = mongoRepository;
         this.mapper = mapper;
+        this.mongoTemplate = mongoTemplate;
     }
 
     @Override
@@ -81,5 +88,17 @@ public class TranscodingJobRepositoryImpl implements TranscodingJobRepository {
     @Override
     public boolean existsByTenantIdAndAssetId(String tenantId, String assetId) {
         return mongoRepository.existsByTenantIdAndAssetId(tenantId, assetId);
+    }
+
+    @Override
+    public Optional<TranscodingJob> claimForDispatch(String tenantId, String jobId, LocalDateTime claimedAt) {
+        return JobDispatchClaim.claim(mongoTemplate, COLLECTION, tenantId, jobId, claimedAt)
+                .map(doc -> mongoTemplate.getConverter().read(TranscodingJobEntity.class, doc))
+                .map(mapper::toModel);
+    }
+
+    @Override
+    public boolean releaseDispatchClaim(String tenantId, String jobId, LocalDateTime claimedAt) {
+        return JobDispatchClaim.release(mongoTemplate, COLLECTION, tenantId, jobId, claimedAt);
     }
 }

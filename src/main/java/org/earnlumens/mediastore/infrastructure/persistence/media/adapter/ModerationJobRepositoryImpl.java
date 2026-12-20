@@ -103,6 +103,18 @@ public class ModerationJobRepositoryImpl implements ModerationJobRepository {
     }
 
     @Override
+    public Optional<ModerationJob> claimForDispatch(String tenantId, String jobId, LocalDateTime claimedAt) {
+        return JobDispatchClaim.claim(mongoTemplate, COLLECTION, tenantId, jobId, claimedAt)
+                .map(doc -> mongoTemplate.getConverter().read(ModerationJobEntity.class, doc))
+                .map(mapper::toModel);
+    }
+
+    @Override
+    public boolean releaseDispatchClaim(String tenantId, String jobId, LocalDateTime claimedAt) {
+        return JobDispatchClaim.release(mongoTemplate, COLLECTION, tenantId, jobId, claimedAt);
+    }
+
+    @Override
     public boolean claimCompletion(String tenantId, String jobId) {
         Bson filter = Filters.and(
                 idFilter(jobId),
