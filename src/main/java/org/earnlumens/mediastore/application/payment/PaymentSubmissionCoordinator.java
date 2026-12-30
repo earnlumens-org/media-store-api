@@ -91,8 +91,8 @@ public class PaymentSubmissionCoordinator {
         try {
             paymentService.finalizeSubmission(locked);
         } catch (Exception e) {
-            // The pipeline already moved the order to FAILED on every error path;
-            // the reconciliation watchdog issues the final on-chain verdict.
+            // Refused orders are FAILED, anything else is still PROCESSING; the
+            // reconciliation watchdog gets both to a verdict of the chain.
             logger.error("Async payment finalization failed (order left to reconciliation): orderId={}: {}",
                     locked.order().getId(), e.getMessage());
         } finally {

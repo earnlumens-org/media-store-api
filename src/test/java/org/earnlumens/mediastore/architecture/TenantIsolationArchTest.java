@@ -61,16 +61,18 @@ class TenantIsolationArchTest {
             // "already consumed" check MUST be cross-tenant — scoping it by tenant would
             // allow replaying the same on-chain payment in a different tenant.
             "OrderRepository#existsCompletedByStellarTxHashExcludingOrder",
-            // Platform-level payment reconciliation watchdog scans stuck PROCESSING
-            // orders across all tenants (runs under TenantContext.runWithoutTenant;
-            // every repair transition is CAS and re-scoped by the order's own tenantId)
-            "OrderRepository#findByStatusAndExpiresAtBefore",
-            // Platform-level payment reconciliation watchdog re-checks FAILED orders
-            // across all tenants for late-landing on-chain transactions
-            "OrderRepository#findByStatus",
+            // Platform-level payment reconciliation watchdog scans submitted orders the
+            // chain has not settled across all tenants (runs under
+            // TenantContext.runWithoutTenant; every transition is CAS and re-scoped by
+            // the order's own tenantId)
+            "OrderRepository#findAwaitingChainVerdict",
+            // Same watchdog, orders closed as EXPIRED but not for good (PCI-01)
+            "OrderRepository#findExpiredToCheckAgain",
             // Platform-level payment reconciliation watchdog finds recently COMPLETED
             // orders across all tenants to repair missing entitlements
             "OrderRepository#findByStatusAndCompletedAtAfter",
+            // Same watchdog, orders paid and not marked as delivered
+            "OrderRepository#findPaidAndNotDelivered",
             // Batch lookup keyed by orderId (globally unique); used by the payment
             // reconciliation watchdog to detect COMPLETED orders without entitlement
             "EntitlementRepository#findOrderIdsWithEntitlements",
@@ -91,7 +93,9 @@ class TenantIsolationArchTest {
             "PublishingBlockRepository#findBlocksToLock",
             // Platform-level publishing scheduler publishes due blocks across all tenants
             // (same runWithoutTenant + per-block tenant-scoped CAS pattern as above)
-            "PublishingBlockRepository#findBlocksToPublish"
+            "PublishingBlockRepository#findBlocksToPublish",
+            // Same scheduler, items that reached their block after it was published
+            "PublishingQueueItemRepository#findUnreleased"
     );
 
     // ── Methods that carry tenantId inside the entity (e.g. save) ──

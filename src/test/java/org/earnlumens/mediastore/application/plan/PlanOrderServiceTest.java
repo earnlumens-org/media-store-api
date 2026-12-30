@@ -1,5 +1,6 @@
 package org.earnlumens.mediastore.application.plan;
 
+import com.mongodb.client.result.UpdateResult;
 import org.earnlumens.mediastore.application.payment.StellarTransactionService;
 import org.earnlumens.mediastore.infrastructure.billing.read.PlatformBillingConfigReadModel;
 import org.earnlumens.mediastore.infrastructure.billing.read.PlatformBillingConfigReadRepository;
@@ -18,6 +19,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.UpdateDefinition;
 
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -53,6 +56,8 @@ class PlanOrderServiceTest {
     void setUp() {
         repository = mock(PlanOrderMongoRepository.class);
         mongoTemplate = mock(MongoTemplate.class);
+        when(mongoTemplate.updateMulti(any(Query.class), any(UpdateDefinition.class), eq(PlanOrderDocument.class)))
+                .thenReturn(UpdateResult.acknowledged(0, 0L, null));
         tenantConfigService = mock(TenantConfigService.class);
         billingRepo = mock(PlatformBillingConfigReadRepository.class);
         stellarTxService = mock(StellarTransactionService.class);

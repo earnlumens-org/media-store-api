@@ -31,6 +31,9 @@ public class PublishingQueueItemEntity {
     private String blockId;
     private long blockSequence;
     private LocalDateTime blockPublishAt;
+
+    /** Not to be released again before this: moderation is holding what it publishes. Only read in queries. */
+    private LocalDateTime heldUntil;
     /** Enum name: ENTRY / COLLECTION / … */
     private String entityType;
     private String entityId;

@@ -16,6 +16,8 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
@@ -50,6 +52,11 @@ import java.util.function.Function;
  *       and the next node in order is tried. <em>Definitive answers</em> (4xx
  *       such as account-not-found) propagate immediately — a different node
  *       would give the same answer.</li>
+ *   <li><b>Payment verification</b> ({@link #firstConclusive}) — the one read
+ *       where that assumption is not acceptable: nodes lag each other, so "not
+ *       found" from one of them does not end the search, and a node that
+ *       answers with anything unusable (including 4xx) is set aside and the
+ *       next one asked.</li>
  *   <li><b>Submits</b> ({@link #submitServer}) — exactly ONE node (the same
  *       first-healthy-in-order as reads), ONE attempt, never retried here.
  *       Re-submitting a tx whose first attempt may have landed can surface
@@ -220,6 +227,46 @@ public class HorizonServerPool {
     }
 
     /**
+     * Asks the nodes, in configured order, until one gives a conclusive answer.
+     * The probe returns empty when its node answered but settled nothing (for
+     * example "not found"), and throws when the node could not answer: that
+     * node enters its cooldown, whatever the exception, and the next is asked.
+     * Nodes already cooling down are asked only if no healthy node answered, or
+     * if {@code askEveryNode} says that what they answered is about to be acted
+     * upon (asking a node that hangs costs the whole timeout, every time).
+     *
+     * @return the first conclusive answer, or empty if no node gave one
+     */
+    public <T> Optional<T> firstConclusive(String opName, Function<Server, Optional<T>> probe,
+                                           BooleanSupplier askEveryNode) {
+        long now = System.currentTimeMillis();
+        boolean[] attempted = new boolean[nodes.size()];
+        boolean answered = false;
+        for (boolean healthyOnly : new boolean[]{true, false}) {
+            if (answered && !askEveryNode.getAsBoolean()) {
+                break;
+            }
+            for (int idx = 0; idx < nodes.size(); idx++) {
+                Node node = nodes.get(idx);
+                if (attempted[idx] || (healthyOnly && node.isDown(now))) {
+                    continue;
+                }
+                attempted[idx] = true;
+                try {
+                    Optional<T> answer = probe.apply(node.server);
+                    if (answer.isPresent()) {
+                        return answer;
+                    }
+                    answered = true;
+                } catch (RuntimeException e) {
+                    markDown(node, opName, e);
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
      * Node that receives transaction submissions: the FIRST healthy node in
      * configured order (deterministic; future self-hosted nodes listed first
      * take over automatically). The caller performs exactly one attempt —
@@ -246,6 +293,14 @@ public class HorizonServerPool {
                 return;
             }
         }
+    }
+
+    /**
+     * Base URL of one of this pool's nodes, for the requests the SDK has no
+     * method for. It may carry a provider key: never log it.
+     */
+    public String urlOf(Server server) {
+        return nodes.stream().filter(n -> n.server == server).findFirst().orElseThrow().url;
     }
 
     /**

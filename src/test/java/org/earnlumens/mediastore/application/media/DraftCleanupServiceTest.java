@@ -95,6 +95,22 @@ class DraftCleanupServiceTest {
         verify(entryRepository, never()).deleteByTenantIdAndId(any(), any());
     }
 
+    // ─── Once on sale → never deleted ─────────────────────────
+
+    /** A text needs no file, and its author may take it back to draft after selling it. */
+    @Test
+    void draftThatWasPublishedOnce_isKept_becauseSomebodyMayHaveBoughtIt() {
+        Entry sold = orphanedDraft("entry-1", EntryType.RESOURCE);
+        sold.setPublishedAt(LocalDateTime.now().minusDays(10));
+        when(entryRepository.findByTenantIdAndStatusAndCreatedAtBefore(eq(TENANT), eq(EntryStatus.DRAFT), any()))
+                .thenReturn(List.of(sold));
+        when(assetRepository.findByTenantIdAndEntryId(eq(TENANT), any())).thenReturn(Collections.emptyList());
+
+        assertEquals(0, service.cleanOrphanedDrafts().deletedCount());
+
+        verify(entryRepository, never()).deleteByTenantIdAndId(any(), any());
+    }
+
     // ─── Orphaned drafts with no assets → deleted ─────────────
 
     @Test

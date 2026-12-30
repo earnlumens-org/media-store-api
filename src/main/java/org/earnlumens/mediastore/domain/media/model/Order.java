@@ -45,6 +45,21 @@ public class Order {
     private String integrityHash;
     /** When this order expires (timeBounds maxTime) */
     private LocalDateTime expiresAt;
+    /** When the chain first proved that this order was not paid. Null while that is not established. */
+    private LocalDateTime chainVerdictAt;
+    /**
+     * Next check against the chain. On an order without a verdict, null means not
+     * scheduled yet; on one with a verdict, that the verdict is final.
+     */
+    private LocalDateTime nextReconcileAt;
+    /**
+     * Payments that may be repeated only: whether the buyer knows this one went
+     * through. Null: not known. False: they tried again while it was in doubt, so
+     * they must be told before being charged again.
+     */
+    private Boolean buyerInformed;
+    /** When the effect of a publishing payment was applied; null while it is owed. Unused by the other types. */
+    private LocalDateTime deliveredAt;
     /** Snapshot of the payment splits at order-creation time (amounts, not just percents) */
     private List<PaymentSplit> paymentSplits = new ArrayList<>();
 
@@ -110,6 +125,15 @@ public class Order {
     public void setIntegrityHash(String integrityHash) { this.integrityHash = integrityHash; }
     public LocalDateTime getExpiresAt() { return expiresAt; }
     public void setExpiresAt(LocalDateTime expiresAt) { this.expiresAt = expiresAt; }
+    public LocalDateTime getChainVerdictAt() { return chainVerdictAt; }
+    public void setChainVerdictAt(LocalDateTime chainVerdictAt) { this.chainVerdictAt = chainVerdictAt; }
+    public LocalDateTime getNextReconcileAt() { return nextReconcileAt; }
+    public void setNextReconcileAt(LocalDateTime nextReconcileAt) { this.nextReconcileAt = nextReconcileAt; }
+    public Boolean getBuyerInformed() { return buyerInformed; }
+    public void setBuyerInformed(Boolean buyerInformed) { this.buyerInformed = buyerInformed; }
+
+    public LocalDateTime getDeliveredAt() { return deliveredAt; }
+    public void setDeliveredAt(LocalDateTime deliveredAt) { this.deliveredAt = deliveredAt; }
     public List<PaymentSplit> getPaymentSplits() { return paymentSplits; }
     public void setPaymentSplits(List<PaymentSplit> paymentSplits) { this.paymentSplits = paymentSplits; }
 

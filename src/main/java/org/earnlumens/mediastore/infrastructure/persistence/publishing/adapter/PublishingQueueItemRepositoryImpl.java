@@ -1,5 +1,6 @@
 package org.earnlumens.mediastore.infrastructure.persistence.publishing.adapter;
 
+import org.earnlumens.mediastore.domain.publishing.model.PublishingBlock;
 import org.earnlumens.mediastore.domain.publishing.model.PublishingEntityType;
 import org.earnlumens.mediastore.domain.publishing.model.PublishingQueueItem;
 import org.earnlumens.mediastore.domain.publishing.model.PublishingQueueItemStatus;
@@ -94,19 +95,21 @@ public class PublishingQueueItemRepositoryImpl implements PublishingQueueItemRep
     }
 
     @Override
-    public long countActiveBySpaceBeforeSequence(String tenantId, String spaceId, long sequence) {
+    public long countActiveBySpaceBeforeSequence(String tenantId, String spaceId, long sequence, LocalDateTime now) {
         Query q = Query.query(Criteria.where("tenantId").is(tenantId)
                 .and("spaceId").is(spaceId)
                 .and("status").in(ACTIVE_STATUSES)
+                .and("blockPublishAt").gt(now)
                 .and("blockSequence").lt(sequence));
         return mongoTemplate.count(q, PublishingQueueItemEntity.class);
     }
 
     @Override
-    public long countActiveBySpace(String tenantId, String spaceId) {
+    public long countActiveBySpace(String tenantId, String spaceId, LocalDateTime now) {
         Query q = Query.query(Criteria.where("tenantId").is(tenantId)
                 .and("spaceId").is(spaceId)
-                .and("status").in(ACTIVE_STATUSES));
+                .and("status").in(ACTIVE_STATUSES)
+                .and("blockPublishAt").gt(now));
         return mongoTemplate.count(q, PublishingQueueItemEntity.class);
     }
 
@@ -141,11 +144,50 @@ public class PublishingQueueItemRepositoryImpl implements PublishingQueueItemRep
     }
 
     @Override
+    public Optional<PublishingQueueItem> tryMoveWithFastPass(String tenantId, String itemId, String fromBlockId,
+                                                             PublishingBlock to, String orderId) {
+        Query q = Query.query(Criteria.where("tenantId").is(tenantId)
+                .and("_id").is(itemId)
+                .and("blockId").is(fromBlockId)
+                .and("status").is(PublishingQueueItemStatus.QUEUED.name()));
+        Update u = new Update()
+                .set("blockId", to.getId())
+                .set("blockSequence", to.getSequence())
+                .set("blockPublishAt", to.getPublishAt())
+                .set("fastPass", true)
+                .push("appliedOrderIds", orderId);
+        return Optional.ofNullable(mongoTemplate.findAndModify(q, u, RETURN_NEW,
+                        PublishingQueueItemEntity.class))
+                .map(mapper::toModel);
+    }
+
+    @Override
+    public void postpone(String tenantId, String itemId, LocalDateTime until) {
+        Query q = Query.query(Criteria.where("tenantId").is(tenantId)
+                .and("_id").is(itemId)
+                .and("status").in(ACTIVE_STATUSES));
+        mongoTemplate.updateFirst(q, new Update().set("heldUntil", until), PublishingQueueItemEntity.class);
+    }
+
+    @Override
+    public List<PublishingQueueItem> findUnreleased(LocalDateTime now, int limit) {
+        // Naming the first field of idx_pubitem_active_unique, which holds only the
+        // active items, lets Mongo use it instead of reading the whole collection.
+        Query q = Query.query(Criteria.where("tenantId").gt("")
+                        .and("status").in(ACTIVE_STATUSES)
+                        .and("blockPublishAt").lte(now)
+                        .and("heldUntil").not().gt(now))
+                .limit(limit);
+        return mongoTemplate.find(q, PublishingQueueItemEntity.class).stream()
+                .map(mapper::toModel).toList();
+    }
+
+    @Override
     public Optional<PublishingQueueItem> tryMarkPublished(String tenantId, String itemId,
                                                           LocalDateTime publishedAt) {
         Query q = Query.query(Criteria.where("tenantId").is(tenantId)
                 .and("_id").is(itemId)
-                .and("status").is(PublishingQueueItemStatus.LOCKED.name()));
+                .and("status").in(ACTIVE_STATUSES));
         Update u = new Update()
                 .set("status", PublishingQueueItemStatus.PUBLISHED.name())
                 .set("publishedAt", publishedAt);
@@ -159,7 +201,7 @@ public class PublishingQueueItemRepositoryImpl implements PublishingQueueItemRep
                                                           LocalDateTime now) {
         Query q = Query.query(Criteria.where("tenantId").is(tenantId)
                 .and("_id").is(itemId)
-                .and("status").is(PublishingQueueItemStatus.LOCKED.name()));
+                .and("status").in(ACTIVE_STATUSES));
         Update u = new Update()
                 .set("status", PublishingQueueItemStatus.CANCELLED.name())
                 .set("cancelledAt", now);

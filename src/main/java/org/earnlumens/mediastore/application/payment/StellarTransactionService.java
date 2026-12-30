@@ -1,5 +1,6 @@
 package org.earnlumens.mediastore.application.payment;
 
+import org.earnlumens.mediastore.application.payment.AbsenceEvidence.Evidence;
 import org.earnlumens.mediastore.domain.media.model.Order;
 import org.earnlumens.mediastore.domain.media.model.PaymentSplit;
 import org.earnlumens.mediastore.infrastructure.config.StellarConfig;
@@ -14,6 +15,7 @@ import org.stellar.sdk.exception.BadRequestException;
 import org.stellar.sdk.operations.Operation;
 import org.stellar.sdk.operations.PaymentOperation;
 import org.stellar.sdk.responses.FeeStatsResponse;
+import org.stellar.sdk.responses.Problem;
 import org.stellar.sdk.responses.TransactionResponse;
 
 import java.math.BigDecimal;
@@ -21,10 +23,14 @@ import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -53,15 +59,27 @@ public class StellarTransactionService {
      */
     private static final long MAX_BASE_FEE = 10_000L;  // 0.001 XLM per op
 
+    /**
+     * How far past an order's {@code expiresAt} a ledger must be before its
+     * absence is settled. The timebounds alone would only require reaching
+     * {@code expiresAt}; the margin also gives the nodes time to catch up.
+     */
+    public static final long SETTLEMENT_GRACE_SECONDS = 120L;
+
+    /** Nodes that must prove, each on its own, that a transaction is absent (or all, if fewer are configured). */
+    static final int ABSENCE_PROOFS = 2;
+
     private final StellarConfig stellarConfig;
     private final HorizonServerPool horizonPool;
     private final Network network;
+    private final AbsenceEvidence absenceEvidence;
 
     @Autowired
     public StellarTransactionService(StellarConfig stellarConfig, HorizonServerPool horizonPool) {
         this.stellarConfig = stellarConfig;
         this.horizonPool = horizonPool;
         this.network = new Network(stellarConfig.getNetworkPassphrase());
+        this.absenceEvidence = new AbsenceEvidence(horizonPool, network);
     }
 
     /** Package-private constructor for unit testing with a mock Server (single-node pool). */
@@ -80,6 +98,12 @@ public class StellarTransactionService {
      */
     public BuildResult buildTransaction(String buyerWallet, BigDecimal totalXlm,
                                         List<PaymentSplit> splits, String memo) {
+        return buildTransaction(buyerWallet, totalXlm, splits, memo, stellarConfig.getTxTimeoutSeconds());
+    }
+
+    /** @param timeoutSeconds how long the network will accept the transaction */
+    public BuildResult buildTransaction(String buyerWallet, BigDecimal totalXlm,
+                                        List<PaymentSplit> splits, String memo, long timeoutSeconds) {
         try {
             // Load buyer account — fails if wallet is not funded on Stellar network.
             // Horizon may throw AccountNotFoundException (404) or BadRequestException (400)
@@ -98,7 +122,7 @@ public class StellarTransactionService {
 
             TransactionBuilder txBuilder = new TransactionBuilder(sourceAccount, network)
                     .setBaseFee(baseFee)
-                    .setTimeout(stellarConfig.getTxTimeoutSeconds())
+                    .setTimeout(timeoutSeconds)
                     .addMemo(Memo.text(memo));
 
             // Add one payment operation per split recipient
@@ -451,15 +475,23 @@ public class StellarTransactionService {
                 logger.info("Stellar tx submitted successfully: hash={}", response.getHash());
                 return SubmissionOutcome.SUBMITTED;
             }
+            if (response.getSuccessful() == null) {
+                logger.warn("Stellar tx submission answered without a result (will verify on-chain): hash={}",
+                        expectedHash);
+                return SubmissionOutcome.UNKNOWN;
+            }
             String resultXdr = response.getResultXdr() != null ? response.getResultXdr() : "unknown";
             logger.error("Stellar tx submission rejected: hash={}, resultXdr={}", expectedHash, resultXdr);
             return SubmissionOutcome.REJECTED;
-        } catch (BadRequestException e) {
-            // Horizon definitively rejected the tx (e.g. tx_bad_seq, tx_bad_auth).
-            logger.error("Stellar tx rejected by Horizon (400): hash={}", expectedHash, e);
-            return SubmissionOutcome.REJECTED;
         } catch (Exception e) {
-            // Timeout / 504 / network error: the tx MAY still have made it on-chain.
+            String networkResult = networkResult(e);
+            if (networkResult != null) {
+                // The network itself refused the tx (e.g. tx_bad_seq, tx_bad_auth).
+                logger.error("Stellar tx rejected by the network: hash={}, result={}", expectedHash, networkResult);
+                return SubmissionOutcome.REJECTED;
+            }
+            // Timeout / 504 / network error, or a 4xx that carries no verdict of
+            // the network (credentials, quota, proxy): the tx MAY be on-chain.
             // The caller must resolve via verifyTransactionOnChain before failing the order.
             // Rotate future submits away from this node during its cooldown.
             horizonPool.reportSubmitFailure(submitServer, e);
@@ -468,37 +500,197 @@ public class StellarTransactionService {
         }
     }
 
-    /**
-     * Server-side source of truth: queries Horizon's official
-     * {@code GET /transactions/{hash}} endpoint and confirms the transaction
-     * exists, was applied successfully, was included in a ledger and matches
-     * the order (source account + memo). No client data is involved.
-     *
-     * @return true only if the exact transaction is confirmed successful on-chain
-     */
-    public boolean verifyTransactionOnChain(String txHash, Order order) {
-        try {
-            TransactionResponse tx = horizonPool.executeRead("getTransaction", s -> s.transactions().transaction(txHash));
-            if (tx == null) {
-                return false;
-            }
-            boolean successful = Boolean.TRUE.equals(tx.getSuccessful());
-            boolean hashMatches = txHash.equalsIgnoreCase(tx.getHash());
-            boolean inLedger = tx.getLedger() != null && tx.getLedger() > 0;
-            boolean sourceMatches = order.getBuyerWallet() != null
-                    && order.getBuyerWallet().equals(tx.getSourceAccount());
+    /** The network's own result (transaction and operation codes) carried by a Horizon 4xx, or null if none. */
+    private static String networkResult(Exception e) {
+        if (!(e instanceof BadRequestException rejection)) {
+            return null;
+        }
+        Problem problem = rejection.getProblem();
+        if (problem == null || problem.getExtras() == null || problem.getExtras().getResultCodes() == null) {
+            return null;
+        }
+        Problem.Extras.ResultCodes codes = problem.getExtras().getResultCodes();
+        return codes.getTransactionResultCode() == null
+                ? null
+                : codes.getTransactionResultCode() + " " + codes.getOperationsResultCodes();
+    }
 
-            if (!(successful && hashMatches && inLedger && sourceMatches)) {
-                logger.error("On-chain verification FAILED: hash={}, successful={}, hashMatches={}, inLedger={}, sourceMatches={}",
-                        txHash, successful, hashMatches, inLedger, sourceMatches);
-                return false;
+    /**
+     * Server-side source of truth: asks Horizon for the exact transaction of an
+     * order and says what is <b>known</b> about it. "Could not tell" is an
+     * answer of its own and never a "no" (PCI-01): an order may be closed as
+     * unpaid only on {@link ChainVerdict#FAILED_ON_CHAIN} or a proven absence,
+     * and completed only on {@link ChainVerdict#CONFIRMED}. No client data is
+     * involved.
+     *
+     * <p>Absence is proven, not presumed, and the proof is not that a node lacks
+     * the tx: it is what the node affirms about the sequence number the tx needed
+     * ({@link AbsenceEvidence}). It takes {@link #ABSENCE_PROOFS} nodes that
+     * affirm it, that no node has the tx, including the ones in cooldown, and that
+     * none contradicts them: a single node that saw the number used, and cannot say
+     * by what, overrules any that report it unused. Whether <b>every</b> node
+     * affirmed it is part of the answer: closing an order can be undone, charging
+     * the buyer again cannot.
+     */
+    public ChainVerdict verifyTransactionOnChain(String txHash, Order order) {
+        if (txHash == null) {
+            // Nothing to look up, and nothing was submitted: verifySignedXdrAgainstOrder
+            // refuses an order without a hash. Its lock is respected while the window lasts.
+            return order.getExpiresAt() == null || !Instant.now().isBefore(settledAt(order))
+                    ? ChainVerdict.NEVER_LANDED : ChainVerdict.UNDETERMINED;
+        }
+        Optional<Transaction> prepared = preparedIfWindowIsOver(txHash, order);
+        int requiredProofs = Math.min(ABSENCE_PROOFS, horizonPool.size());
+        Map<Evidence, Integer> said = new EnumMap<>(Evidence.class);
+        boolean[] answered = {false};
+        boolean[] incoherent = {false};
+        Optional<ChainVerdict> found = horizonPool.firstConclusive("getTransaction", node -> {
+            TransactionResponse tx = findTransaction(node, txHash);
+            if (tx == null && prepared.isPresent()) {
+                Evidence evidence = absenceEvidence.from(node, prepared.get(), settledAt(order));
+                said.merge(evidence, 1, Integer::sum);
+                if (evidence == Evidence.USED_BY_UNKNOWN) {
+                    // The first answer may predate the ingestion of the tx's ledger. What
+                    // the node said counts even if it cannot be asked again.
+                    tx = findTransaction(node, txHash);
+                }
             }
-            logger.info("On-chain verification OK: hash={}, ledger={}", txHash, tx.getLedger());
-            return true;
-        } catch (Exception e) {
-            // Not found / network error → NOT verified. Never assume success.
-            logger.warn("On-chain verification could not confirm tx: hash={}", txHash, e);
+            answered[0] = true;
+            if (tx == null) {
+                return Optional.empty();
+            }
+            Optional<ChainVerdict> verdict = classify(tx, txHash, order);
+            incoherent[0] |= verdict.isEmpty();
+            return verdict;
+        }, () -> proofsOfAbsence(said) >= requiredProofs);
+
+        ChainVerdict verdict;
+        if (found.isPresent()) {
+            verdict = found.get();
+        } else if (proofsOfAbsence(said) >= requiredProofs && !incoherent[0]) {
+            verdict = proofsOfAbsence(said) == horizonPool.size()
+                    ? ChainVerdict.NEVER_LANDED : ChainVerdict.NEVER_LANDED_NOT_UNANIMOUS;
+        } else {
+            verdict = answered[0] ? ChainVerdict.UNDETERMINED : ChainVerdict.UNREADABLE;
+        }
+        if (verdict == ChainVerdict.UNREADABLE) {
+            logger.warn("On-chain verification: no Horizon node could answer, nothing is assumed: hash={}", txHash);
+        } else {
+            logger.info("On-chain verification: hash={}, verdict={}", txHash, verdict);
+        }
+        return verdict;
+    }
+
+    /**
+     * @return the transaction, or null if this node states it does not have it
+     * @throws RuntimeException if the node gave no usable answer
+     */
+    private static TransactionResponse findTransaction(Server node, String txHash) {
+        try {
+            TransactionResponse tx = node.transactions().transaction(txHash);
+            if (tx == null) {
+                throw new IllegalStateException("Horizon answered without a transaction");
+            }
+            return tx;
+        } catch (BadRequestException e) {
+            // Only Horizon's own "not found" says the tx is absent. A 404 from a
+            // proxy or a provider gateway does not carry Horizon's problem type.
+            Problem problem = e.getProblem();
+            if (Integer.valueOf(404).equals(e.getCode()) && problem != null
+                    && problem.getType() != null && problem.getType().endsWith("/not_found")) {
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    /** What an existing transaction says about the order; empty if the answer is not coherent. */
+    private static Optional<ChainVerdict> classify(TransactionResponse tx, String txHash, Order order) {
+        boolean hashMatches = AbsenceEvidence.isSame(tx, txHash);
+        boolean inLedger = tx.getLedger() != null && tx.getLedger() > 0;
+        boolean sourceMatches = order.getBuyerWallet() != null
+                && order.getBuyerWallet().equals(tx.getSourceAccount());
+        if (!hashMatches || !inLedger || !sourceMatches || tx.getSuccessful() == null) {
+            // The hash covers every field, so this is a malformed answer, not a payment that failed.
+            logger.error("On-chain verification got an incoherent answer: hash={}, successful={}, hashMatches={}, "
+                    + "inLedger={}, sourceMatches={}", txHash, tx.getSuccessful(), hashMatches, inLedger, sourceMatches);
+            return Optional.empty();
+        }
+        return Optional.of(tx.getSuccessful() ? ChainVerdict.CONFIRMED : ChainVerdict.FAILED_ON_CHAIN);
+    }
+
+    /** When a ledger closed late enough to settle the order: see {@link #SETTLEMENT_GRACE_SECONDS}. */
+    private static Instant settledAt(Order order) {
+        return order.getExpiresAt().toInstant(ZoneOffset.UTC).plusSeconds(SETTLEMENT_GRACE_SECONDS);
+    }
+
+    /**
+     * The transaction of the order as it was prepared, once no ledger can apply
+     * it any more; empty while it still could be, or if it cannot be told.
+     */
+    private Optional<Transaction> preparedIfWindowIsOver(String txHash, Order order) {
+        if (order.getExpiresAt() == null || Instant.now().isBefore(settledAt(order))) {
+            return Optional.empty();
+        }
+        try {
+            Transaction prepared = (Transaction) AbstractTransaction.fromEnvelopeXdr(order.getUnsignedXdr(), network);
+            if (txHash.equalsIgnoreCase(HexFormat.of().formatHex(prepared.hash()))) {
+                return Optional.of(prepared);
+            }
+            logger.error("On-chain verification: the prepared transaction is not the one of the order: hash={}", txHash);
+        } catch (RuntimeException e) {
+            logger.error("On-chain verification: the prepared transaction cannot be read: hash={}: {}",
+                    txHash, e.toString());
+        }
+        return Optional.empty();
+    }
+
+    private static int proofsOfAbsence(Map<Evidence, Integer> said) {
+        return said.getOrDefault(Evidence.USED_BY_ANOTHER, 0)
+                + (said.containsKey(Evidence.USED_BY_UNKNOWN) ? 0 : said.getOrDefault(Evidence.NUMBER_UNUSED, 0));
+    }
+
+    /**
+     * Whether at most one of two prepared transactions can ever be applied: the
+     * Stellar protocol consumes a sequence number once, so two transactions of
+     * the same account with the same sequence number exclude each other.
+     */
+    public boolean areMutuallyExclusive(String unsignedXdr, String otherUnsignedXdr) {
+        if (unsignedXdr == null || otherUnsignedXdr == null) {
             return false;
+        }
+        try {
+            Transaction a = (Transaction) AbstractTransaction.fromEnvelopeXdr(unsignedXdr, network);
+            Transaction b = (Transaction) AbstractTransaction.fromEnvelopeXdr(otherUnsignedXdr, network);
+            return a.getSourceAccount().equals(b.getSourceAccount())
+                    && a.getSequenceNumber() == b.getSequenceNumber();
+        } catch (RuntimeException e) {
+            logger.warn("Could not compare prepared transactions, treating them as independent: {}", e.toString());
+            return false;
+        }
+    }
+
+    /** What the chain is known to say about an order's transaction. */
+    public enum ChainVerdict {
+        /** Applied successfully and matches the order: the payment was made. Final. */
+        CONFIRMED,
+        /** Included in a ledger but failed: it moved no money and cannot be applied again. Final. */
+        FAILED_ON_CHAIN,
+        /** Every node affirms that no ledger has it nor will. Closes the order, and is checked again later. */
+        NEVER_LANDED,
+        /**
+         * Enough nodes affirm it to close the order, but another could not be asked or could not tell: until the
+         * closing is final, a new payment has to exclude this one.
+         */
+        NEVER_LANDED_NOT_UNANIMOUS,
+        /** Not visible, but its absence is not proven (window open, nodes behind, or not agreeing). */
+        UNDETERMINED,
+        /** No node gave a usable answer: nothing is known. */
+        UNREADABLE;
+
+        /** True only when it is established that this transaction did not and will not pay. */
+        public boolean isUnpaidForGood() {
+            return this == FAILED_ON_CHAIN || this == NEVER_LANDED || this == NEVER_LANDED_NOT_UNANIMOUS;
         }
     }
 
@@ -506,7 +698,7 @@ public class StellarTransactionService {
     public enum SubmissionOutcome {
         /** Horizon accepted the tx and reported successful=true (still re-verified on-chain). */
         SUBMITTED,
-        /** Horizon definitively rejected the tx. */
+        /** The network refused the tx, with a result code of its own. */
         REJECTED,
         /** Outcome ambiguous (timeout); must be resolved by on-chain lookup. */
         UNKNOWN
