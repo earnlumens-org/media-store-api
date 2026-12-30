@@ -8,12 +8,13 @@ This document explains the layered architecture implemented in `media-store-api`
 2. [Package Layout](#package-layout)
 3. [Architecture Layers](#architecture-layers)
 4. [Tenant Isolation (**CRITICAL**)](#tenant-isolation-critical)
-5. [Feature-First Organization (waitlist, user, ...)](#feature-first-organization-waitlist-user-)
-6. [End-to-End Example: User](#end-to-end-example-user)
-7. [Cross-Cutting Services (External Integrations, Shared Infrastructure)](#cross-cutting-services-external-integrations-shared-infrastructure)
-8. [How to Implement a New Feature](#how-to-implement-a-new-feature)
-9. [Naming Conventions](#naming-conventions)
-10. [Request Flow Cheatsheet](#request-flow-cheatsheet)
+5. [Payments Settle Themselves (**CRITICAL**)](#payments-settle-themselves-critical)
+6. [Feature-First Organization (waitlist, user, ...)](#feature-first-organization-waitlist-user-)
+7. [End-to-End Example: User](#end-to-end-example-user)
+8. [Cross-Cutting Services (External Integrations, Shared Infrastructure)](#cross-cutting-services-external-integrations-shared-infrastructure)
+9. [How to Implement a New Feature](#how-to-implement-a-new-feature)
+10. [Naming Conventions](#naming-conventions)
+11. [Request Flow Cheatsheet](#request-flow-cheatsheet)
 
 ---
 
@@ -219,6 +220,21 @@ infrastructure/tenant/
 ```
 
 > **Full implementation details, developer guide, and rules are in [TENANT-ISOLATION.md](TENANT-ISOLATION.md).** Read it before adding any new feature or repository method.
+
+---
+
+## Payments Settle Themselves (**CRITICAL**)
+
+Stellar payments cannot be undone and the platform makes no manual refunds. So economic integrity and the recovery of payments must be **autonomous**, for everything that is sold now or later, the cart included:
+
+1. A payment confirmed by the ledger always ends up delivering what it paid for.
+2. Nobody is charged twice unless they chose to pay twice.
+3. Nothing is delivered without a payment confirmed by the ledger.
+4. Recovery never waits for the buyer, for an administrator or for traffic.
+
+Alerts supervise these guarantees; they never replace one.
+
+> **What this means in code is in [DATA-MODEL.md](DATA-MODEL.md), §5.0 and §5.3 to §5.5.** Read it before adding anything that charges.
 
 ---
 

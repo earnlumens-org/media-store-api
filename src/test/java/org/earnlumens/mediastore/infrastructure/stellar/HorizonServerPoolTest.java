@@ -17,6 +17,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -60,6 +61,57 @@ class HorizonServerPoolTest {
     @Test
     void sizeReflectsConfiguredNodes() {
         assertEquals(3, fixture(THREE_URLS).pool().size());
+    }
+
+    // ── payment verification: first conclusive answer (PCI-01) ───
+
+    @Test
+    void firstConclusive_goesPastNodesThatSettleNothingOrFail_whateverTheException() {
+        PoolFixture f = fixture(THREE_URLS);
+        List<String> seen = new ArrayList<>();
+        Optional<String> answer = f.pool().firstConclusive("op", s -> {
+            String url = f.urlOf(s);
+            seen.add(url);
+            return switch (url) {
+                case "https://h1.example" -> throw new BadRequestException(403, "quota", null, null);
+                case "https://h2.example" -> Optional.empty();
+                default -> Optional.of("found");
+            };
+        }, () -> false);
+        assertEquals(Optional.of("found"), answer);
+        assertEquals(THREE_URLS, seen);
+        // Unlike in executeRead, a 4xx puts the node aside: here it is no answer.
+        assertEquals("https://h2.example", f.urlOf(f.pool().submitServer()));
+    }
+
+    @Test
+    void firstConclusive_asksCoolingNodesIfNoHealthyOneAnswered_orIfTheAnswersWillBeActedUpon() {
+        PoolFixture f = fixture(THREE_URLS);
+        f.pool().reportSubmitFailure(f.servers().get("https://h1.example"), new ConnectionErrorException(new IOException()));
+
+        List<String> seen = new ArrayList<>();
+        assertTrue(f.pool().firstConclusive("op", s -> {
+            seen.add(f.urlOf(s));
+            return Optional.empty();
+        }, () -> false).isEmpty());
+        assertEquals(List.of("https://h2.example", "https://h3.example"), seen);
+
+        seen.clear();
+        assertEquals(Optional.of("found"), f.pool().firstConclusive("op", s -> {
+            seen.add(f.urlOf(s));
+            return f.urlOf(s).equals("https://h1.example") ? Optional.of("found") : Optional.empty();
+        }, () -> seen.size() == 2));
+        assertEquals(List.of("https://h2.example", "https://h3.example", "https://h1.example"), seen);
+
+        seen.clear();
+        assertEquals(Optional.of("found"), f.pool().firstConclusive("op", s -> {
+            seen.add(f.urlOf(s));
+            if (!f.urlOf(s).equals("https://h1.example")) {
+                throw new ConnectionErrorException(new IOException());
+            }
+            return Optional.of("found");
+        }, () -> false));
+        assertEquals(List.of("https://h2.example", "https://h3.example", "https://h1.example"), seen);
     }
 
     // ── read cascade ─────────────────────────────────────────────

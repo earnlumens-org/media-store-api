@@ -137,7 +137,9 @@ public class OrderRepositoryImpl implements OrderRepository {
         Update update = new Update()
                 .set("status", OrderStatus.COMPLETED.name())
                 .set("stellarTxHash", CompletedTxHashIndex.canonical(stellarTxHash))
-                .set("completedAt", completedAt);
+                .set("completedAt", completedAt)
+                .unset("chainVerdictAt")
+                .unset("nextReconcileAt");
         // Not a plain findAndModify: the completion goes through the one
         // write that enforces hash uniqueness (EL-PAY-001).
         return completedOrderClosing
@@ -175,19 +177,111 @@ public class OrderRepositoryImpl implements OrderRepository {
     // ── Payment reconciliation watchdog scans ──
 
     @Override
-    public List<Order> findByStatusAndExpiresAtBefore(OrderStatus status, LocalDateTime cutoff, int limit) {
-        return orderMongoRepository.findByStatusAndExpiresAtBefore(status.name(), cutoff, PageRequest.of(0, limit))
-                .stream()
-                .map(orderMapper::toModel)
-                .toList();
+    public List<Order> findAwaitingChainVerdict(OrderStatus status, LocalDateTime now,
+                                                LocalDateTime windowClosedBefore, int limit) {
+        Criteria awaiting = Criteria.where("status").is(status.name());
+        if (status == OrderStatus.PROCESSING) {
+            awaiting = awaiting.orOperator(
+                    Criteria.where("expiresAt").lt(windowClosedBefore),
+                    Criteria.where("nextReconcileAt").ne(null));
+        }
+        return findDue(awaiting, now, limit);
     }
 
     @Override
-    public List<Order> findByStatus(OrderStatus status, int limit) {
-        return orderMongoRepository.findByStatus(status.name(), PageRequest.of(0, limit))
-                .stream()
-                .map(orderMapper::toModel)
-                .toList();
+    public List<Order> findExpiredToCheckAgain(LocalDateTime now, boolean includeWithoutVerdict, int limit) {
+        return findDue(includeWithoutVerdict ? expiredNotFinal()
+                : expiredNotFinal().and("chainVerdictAt").ne(null), now, limit);
+    }
+
+    @Override
+    public List<Order> findOpenAttemptsOfBuyer(String tenantId, String userId, TargetType targetType,
+                                               LocalDateTime completedSince) {
+        Criteria unknownToTheBuyer = Criteria.where("completedAt").gt(completedSince).and("buyerInformed").ne(true);
+        Criteria completed = Criteria.where("status").is(OrderStatus.COMPLETED.name());
+        Query query = Query.query(Criteria.where("tenantId").is(tenantId)
+                .and("userId").is(userId)
+                .and("targetType").is(targetType.name())
+                .orOperator(
+                        Criteria.where("status").in(OrderStatus.PENDING.name(),
+                                OrderStatus.PROCESSING.name(), OrderStatus.FAILED.name()),
+                        expiredNotFinal(),
+                        targetType == TargetType.TIP // the payment itself is the delivery
+                                ? completed.andOperator(unknownToTheBuyer)
+                                : completed.orOperator(unknownToTheBuyer, Criteria.where("deliveredAt").is(null))));
+        return mongoTemplate.find(query, OrderEntity.class).stream().map(orderMapper::toModel).toList();
+    }
+
+    /** Submitted, closed, and either never proven unpaid or with a check of that proof pending. */
+    private static Criteria expiredNotFinal() {
+        return Criteria.where("status").is(OrderStatus.EXPIRED.name())
+                .and("signedXdr").ne(null)
+                .orOperator(
+                        Criteria.where("chainVerdictAt").is(null),
+                        Criteria.where("nextReconcileAt").ne(null));
+    }
+
+    @Override
+    public void setBuyerInformed(String tenantId, String orderId, boolean informed) {
+        Query query = Query.query(Criteria.where("_id").is(orderId).and("tenantId").is(tenantId));
+        mongoTemplate.updateFirst(query, new Update().set("buyerInformed", informed), OrderEntity.class);
+    }
+
+    @Override
+    public void buyerSawOutcome(String tenantId, String orderId) {
+        Query query = Query.query(Criteria.where("_id").is(orderId).and("tenantId").is(tenantId)
+                .and("buyerInformed").is(null));
+        mongoTemplate.updateFirst(query, new Update().set("buyerInformed", true), OrderEntity.class);
+    }
+
+    @Override
+    public void markDelivered(String tenantId, String orderId, LocalDateTime deliveredAt) {
+        Query query = Query.query(Criteria.where("_id").is(orderId).and("tenantId").is(tenantId)
+                .and("deliveredAt").is(null));
+        mongoTemplate.updateFirst(query, new Update().set("deliveredAt", deliveredAt), OrderEntity.class);
+    }
+
+    @Override
+    public List<Order> findPaidAndNotDelivered(int limit) {
+        Query query = Query.query(Criteria.where("status").is(OrderStatus.COMPLETED.name()).and("deliveredAt").is(null))
+                .with(Sort.by(Sort.Direction.DESC, "completedAt"))
+                .limit(limit);
+        return mongoTemplate.find(query, OrderEntity.class).stream().map(orderMapper::toModel).toList();
+    }
+
+    /** Due orders, never-checked first (Mongo sorts null lowest), then the longest due. */
+    private List<Order> findDue(Criteria awaiting, LocalDateTime now, int limit) {
+        Criteria due = new Criteria().orOperator(
+                Criteria.where("nextReconcileAt").is(null),
+                Criteria.where("nextReconcileAt").lte(now));
+        Query query = Query.query(new Criteria().andOperator(awaiting, due))
+                .with(Sort.by(Sort.Direction.ASC, "nextReconcileAt", "expiresAt"))
+                .limit(limit);
+        return mongoTemplate.find(query, OrderEntity.class).stream().map(orderMapper::toModel).toList();
+    }
+
+    @Override
+    public void scheduleReconciliation(String tenantId, String orderId, LocalDateTime nextReconcileAt) {
+        Query query = Query.query(Criteria.where("_id").is(orderId).and("tenantId").is(tenantId));
+        mongoTemplate.updateFirst(query, new Update().set("nextReconcileAt", nextReconcileAt), OrderEntity.class);
+    }
+
+    @Override
+    public Optional<Order> tryCloseUnpaid(String tenantId, String orderId, OrderStatus expected,
+                                          LocalDateTime verdictAt, LocalDateTime nextCheckAt) {
+        Query query = Query.query(Criteria.where("_id").is(orderId)
+                .and("tenantId").is(tenantId)
+                .and("status").is(expected.name()));
+        Update update = new Update()
+                .set("status", OrderStatus.EXPIRED.name())
+                .set("chainVerdictAt", verdictAt);
+        if (nextCheckAt != null) {
+            update.set("nextReconcileAt", nextCheckAt);
+        } else {
+            update.unset("nextReconcileAt");
+        }
+        OrderEntity updated = mongoTemplate.findAndModify(query, update, RETURN_NEW, OrderEntity.class);
+        return Optional.ofNullable(updated).map(orderMapper::toModel);
     }
 
     @Override

@@ -38,6 +38,10 @@ public interface EntryRepository {
      */
     boolean addSpacePublication(String tenantId, String entryId, String spaceId, LocalDateTime spacePublishedAt);
 
+    /** Changes {@code spacePublishedAt.<spaceId>}, only if it exists and is in {@code [from, to)}. */
+    void moveSpacePublication(String tenantId, String entryId, String spaceId,
+                              LocalDateTime from, LocalDateTime to, LocalDateTime spacePublishedAt);
+
     Page<Entry> findByTenantIdAndAuthorUsernameAndStatus(String tenantId, String authorUsername, EntryStatus status, Pageable pageable);
 
     Page<Entry> findByTenantIdAndAuthorUsernameAndStatusAndType(String tenantId, String authorUsername, EntryStatus status, EntryType type, Pageable pageable);

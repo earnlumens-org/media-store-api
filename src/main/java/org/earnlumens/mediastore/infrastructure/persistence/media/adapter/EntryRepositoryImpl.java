@@ -7,10 +7,13 @@ import org.earnlumens.mediastore.domain.media.repository.EntryRepository;
 import org.earnlumens.mediastore.infrastructure.persistence.media.entity.EntryEntity;
 import org.earnlumens.mediastore.infrastructure.persistence.media.mapper.EntryMapper;
 import org.earnlumens.mediastore.infrastructure.persistence.media.repository.EntryMongoRepository;
+import org.bson.Document;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.domain.Sort;
+import org.springframework.data.mongodb.core.FindAndReplaceOptions;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
@@ -68,22 +71,34 @@ public class EntryRepositoryImpl implements EntryRepository {
     @Override
     public boolean addSpacePublication(String tenantId, String entryId, String spaceId, LocalDateTime spacePublishedAt) {
         // Idempotency: when the per-space timestamp already exists (scheduler
-        // crash-rerun), the entry counts as published — never re-stamped, so
-        // its feed position is stable.
+        // crash-rerun, or another instance at the same time), the entry counts as
+        // published — never re-stamped, so its feed position is stable.
+        String field = "spacePublishedAt." + spaceId;
+        Query notYet = Query.query(Criteria.where("tenantId").is(tenantId)
+                .and("_id").is(entryId)
+                .and("status").is(EntryStatus.PUBLISHED.name())
+                .and(field).exists(false));
+        Update update = new Update()
+                .addToSet("spaceIds", spaceId)
+                .set(field, spacePublishedAt);
+        if (mongoTemplate.updateFirst(notYet, update, EntryEntity.class).getMatchedCount() > 0) {
+            return true;
+        }
         Query already = Query.query(Criteria.where("tenantId").is(tenantId)
                 .and("_id").is(entryId)
                 .and("status").is(EntryStatus.PUBLISHED.name())
-                .and("spacePublishedAt." + spaceId).exists(true));
-        if (mongoTemplate.exists(already, EntryEntity.class)) {
-            return true;
-        }
+                .and(field).exists(true));
+        return mongoTemplate.exists(already, EntryEntity.class);
+    }
+
+    @Override
+    public void moveSpacePublication(String tenantId, String entryId, String spaceId,
+                                     LocalDateTime from, LocalDateTime to, LocalDateTime spacePublishedAt) {
+        String field = "spacePublishedAt." + spaceId;
         Query query = Query.query(Criteria.where("tenantId").is(tenantId)
                 .and("_id").is(entryId)
-                .and("status").is(EntryStatus.PUBLISHED.name()));
-        Update update = new Update()
-                .addToSet("spaceIds", spaceId)
-                .set("spacePublishedAt." + spaceId, spacePublishedAt);
-        return mongoTemplate.updateFirst(query, update, EntryEntity.class).getModifiedCount() > 0;
+                .and(field).gte(from).lt(to));
+        mongoTemplate.updateFirst(query, new Update().set(field, spacePublishedAt), EntryEntity.class);
     }
 
     @Override
@@ -193,8 +208,37 @@ public class EntryRepositoryImpl implements EntryRepository {
     @Override
     public Entry save(Entry entry) {
         EntryEntity entity = entryMapper.toEntity(entry);
-        EntryEntity saved = entryMongoRepository.save(entity);
+        EntryEntity saved = entity.getId() == null
+                ? entryMongoRepository.save(entity) : replaceKeepingItsSpaces(entity);
         return entryMapper.toModel(saved);
+    }
+
+    /**
+     * Saving replaces the whole document, and whoever saves may have loaded it
+     * before it was published to a space: their copy would take back a publication
+     * that somebody may have paid for. Which spaces an entry is in is only written
+     * by {@link #addSpacePublication} and {@link #moveSpacePublication}.
+     */
+    private EntryEntity replaceKeepingItsSpaces(EntryEntity entity) {
+        Query byId = Query.query(Criteria.where("_id").is(entity.getId()));
+        String collection = mongoTemplate.getCollectionName(EntryEntity.class);
+        for (int attempt = 0; attempt < 10; attempt++) {
+            Document stored = mongoTemplate.findOne(byId, Document.class, collection);
+            if (stored == null) {
+                return entryMongoRepository.save(entity);
+            }
+            EntryEntity current = mongoTemplate.getConverter().read(EntryEntity.class, stored);
+            entity.setSpaceIds(current.getSpaceIds());
+            entity.setSpacePublishedAt(current.getSpacePublishedAt());
+            Query unchanged = Query.query(Criteria.where("_id").is(entity.getId())
+                    .and("spacePublishedAt").is(stored.get("spacePublishedAt")));
+            EntryEntity saved = mongoTemplate.findAndReplace(
+                    unchanged, entity, FindAndReplaceOptions.options().returnNew());
+            if (saved != null) {
+                return saved;
+            }
+        }
+        throw new OptimisticLockingFailureException("Entry " + entity.getId() + " kept changing; not saved");
     }
 
     @Override

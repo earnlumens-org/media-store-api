@@ -125,7 +125,7 @@ A publishable content item (video, audio, image, or resource/article).
 | `resellerEnabled`  | Boolean    | ✔        | `true`       | Whether reseller links may attribute sales of this entry      |
 | `resellerCommissionPercent` | Decimal128 | ✔ | `10`       | Reseller share, carved out of the seller pool (§5.1)          |
 | `tags`             | [String]   |          | `[]`         | Lowercase, max 10 items                                       |
-| `spaceIds`         | [String]   |          | `[]`         | Spaces the entry is published into                            |
+| `spaceIds`         | [String]   |          | `[]`         | Spaces the entry is published into. Never written by `save` (§5.5) |
 | `spacePublishedAt` | Map<String, DateTime> |  | `{}`     | Per-space publication timestamp                               |
 | `contentLanguage`  | String     |          | `null`       | ISO 639-1 code (`"es"`, `"en"`)                               |
 | `thumbnailR2Key`   | String     |          | `null`       | **Denormalized** from the latest THUMBNAIL asset              |
@@ -514,6 +514,29 @@ unlock nothing. A user may legitimately have **several** orders for the same
 target (expired / failed attempts, repeated tips) — orders are **not** unique
 per target.
 
+### 5.0 Permanent principle: payments settle themselves
+
+Stellar payments cannot be undone and EarnLumens keeps no custody, so there is
+nobody to give money back: **the platform makes no manual refunds and must never
+need one**. This holds for every kind of payment, present and future:
+
+1. A payment confirmed by the ledger always ends up delivering what it paid for.
+2. Nobody is charged twice unless they chose to pay twice.
+3. Nothing is delivered without a payment confirmed by the ledger.
+4. Recovery is automatic. It never waits for the buyer to complain or pay again,
+   for an administrator, or for somebody to visit the site.
+
+Alerts and logs supervise these guarantees; they do not provide them. A design that
+needs a person to repair a lost or duplicated payment is not acceptable, however
+unlikely the case. In practice: check **before** charging everything that could
+prevent the delivery (§5.3), take nothing for unpaid without proof (§5.4), and
+record a delivery only once it is done, retrying it until then (§5.5).
+
+**The cart** has to meet it as a whole: one payment, one order and all its items.
+Before charging, every item must be deliverable and not already owned or being paid
+for in another order, alone or in another cart; after it, each item is delivered and
+recorded on its own, so that one that fails is retried without repeating the others.
+
 ### Fields
 
 | Field              | Type       | Required | Default     | Notes                                                        |
@@ -543,7 +566,11 @@ per target.
 | `publishQueueItemId`, `publishSpaceId`, `publishEntityType`, `publishEntityId` | String | | `null` | Publishing-order context (`PUBLISH_FEE` / `PUBLISH_FAST_PASS`) |
 | `createdAt`        | DateTime   | auto     |             |                                                              |
 | `completedAt`      | DateTime   |          | `null`      | Set when status → `COMPLETED`                                |
-| `expiresAt`        | DateTime   | ✔        |             | Tx timeBounds maxTime                                        |
+| `deliveredAt`      | DateTime   |          | `null`      | When the buyer got what this order paid for: the entitlement, or the effect of a publishing payment. A `COMPLETED` order without it is delivered again until it is done (§5.5). `null` also in what was paid before 2026-12-30, until the first cycle marks it |
+| `expiresAt`        | DateTime   | ✔        |             | Never before the tx timeBounds maxTime: once a ledger closes after it, the tx cannot be applied. For a `PUBLISH_FEE`, not after the lock of its block |
+| `chainVerdictAt`   | DateTime   |          | `null`      | When the ledger first **proved** that the order was not paid (PCI-01). An `EXPIRED` order with `signedXdr` and without this mark was closed by an earlier version on a failed read, and is examined again. Removed if the order turns out to be paid |
+| `nextReconcileAt`  | DateTime   |          | `null`      | When the order has to be checked against the ledger next. Without a verdict, `null` = as soon as it is eligible; with one, `null` = the closing is **final**. Set on a `PROCESSING` order, it also means that its submission ended without a confirmation |
+| `buyerInformed`    | Boolean    |          | `null`      | Only for payments that may be repeated (`TIP`, `PUBLISH_FEE`, `PUBLISH_FAST_PASS`): whether the buyer knows that this one went through (§5.3). `null` = not known; `false` = they tried to pay again while it was in doubt |
 | `ledgerPreparedAt`, `ledgerCompletedAt`, `ledgerAttempts`, `ledgerNextAttemptAt`, `ledgerLastError` | — | | | 🔜 **Planned (N2 / D-12).** Outbox marks of the external rights ledger; "pending" = mark absent. Sparse index via migration |
 
 ### Status State Machine
@@ -552,18 +579,19 @@ per target.
 PENDING ──→ PROCESSING ──→ COMPLETED ──→ REFUNDED
    │             │
    ↓             ↓
- EXPIRED       FAILED ──→ EXPIRED
+ EXPIRED       FAILED ──→ EXPIRED   (PROCESSING | FAILED → EXPIRED only on proof)
 ```
 
 | Transition              | Trigger                    | Side-effects                                          |
 |-------------------------|----------------------------|-------------------------------------------------------|
 | `prepare` → `PENDING`  | Buyer requests a payment   | Order saved **with `stellarTxHash`**, `paymentSplits` snapshot, `expiresAt`. Existing orders for the same buyer × target × **`targetType`** are reconciled first (§5.3) |
-| `PENDING → PROCESSING` | Buyer signed; atomic CAS (`lockAndVerify`) | `signedXdr` stored after strict XDR verification + anti-replay by hash |
-| `PROCESSING → COMPLETED` | On-chain confirmation (async by default) | `completedAt`; then `createEntitlement` (§6) / tip no-op / publishing effect. Watchdog repairs crashes between the two |
+| `PENDING → PROCESSING` | Buyer signed; atomic CAS (`lockAndVerify`) | `signedXdr` stored after strict XDR verification + anti-replay by hash. Then, before anything is sent, the check that it can be delivered and charged only once (§5.3): if not, → `FAILED` and nothing is charged |
+| `PROCESSING → COMPLETED` | On-chain confirmation (async by default) | `completedAt`; then `createEntitlement` (§6) / tip no-op / publishing effect. The watchdog retries whatever was not delivered (§5.5) |
 | `PENDING → EXPIRED`    | `expiresAt` reached        | Recycled at next `prepare`                             |
-| `PROCESSING \| FAILED → EXPIRED` | Reconciled against Horizon: tx window closed, not on chain | A new purchase may proceed |
-| `PROCESSING → FAILED`  | Horizon rejected submission | Reconciled later; a late-landing tx is promoted to `COMPLETED` |
-| `COMPLETED → REFUNDED` | **Admin action** (manual; not implemented as an endpoint) | Compensating payment is off-platform (Stellar cannot reverse). Revokes the entitlement (§6). Design preserved by D-09 |
+| `PROCESSING \| FAILED → EXPIRED` | **Proven unpaid** (PCI-01): the tx is in the ledger as failed, or two nodes affirm that its sequence number was not used in time, or was used by another transaction, and no node denies it | `chainVerdictAt`, plus `nextReconcileAt` if what was proven is an absence. A new purchase may proceed, unless it could be charged on top of this one and some node did not affirm it (§5.4). Never on a failed read, nor because a node lacks the tx: the order stays as it is and is checked again (§5.4) |
+| `PROCESSING → FAILED`  | The **network** refused the submission (its own result code), the signed XDR is not the prepared one, or the payment could not be delivered or charged only once (§5.3). An unconfirmed submission stays `PROCESSING` | Reconciled later; a late-landing tx is promoted to `COMPLETED` |
+| `EXPIRED → COMPLETED`  | Only while the closing is not final (no `chainVerdictAt`, or `nextReconcileAt` set): a later check finds the payment on chain | As any completion |
+| `COMPLETED → REFUNDED` | **Admin action** (manual; not implemented as an endpoint) | Compensating payment is off-platform (Stellar cannot reverse). Revokes the entitlement (§6). Design preserved by D-09 for disputes; never the way to settle a lost or duplicated payment (§5.0) |
 
 ### Indexes
 
@@ -639,9 +667,52 @@ orders for the same target — `{tenantId, userId, targetType, entryId}` for an
 entry, `{tenantId, userId, targetType, collectionId}` for a collection, with
 `targetType` fixed to `ENTRY` / `COLLECTION` — and handles each by status:
 `COMPLETED` ⇒ self-heal a missing entitlement, then reject "already
-purchased"; live `PENDING` ⇒ **reuse** (same XDR); `PROCESSING`/`FAILED` ⇒
-reconcile against Horizon (complete, block as in-flight, or expire);
-`EXPIRED`/`REFUNDED` ⇒ ignore.
+purchased"; live `PENDING` ⇒ **reuse** (same XDR); `PROCESSING`, `FAILED` and
+`EXPIRED` submitted and not closed for good ⇒ reconcile against Horizon (§5.4);
+any other `EXPIRED`, and `REFUNDED` ⇒ ignore.
+
+If the reconciliation cannot settle one of them, or closes it without the word of
+every node (§5.4), a new payment could charge the buyer twice. `PROCESSING` blocks
+(`409 PAYMENT_IN_PROGRESS`). `FAILED` and `EXPIRED` block too, unless the new
+transaction **excludes** the earlier one: same source account and same sequence
+number, so the protocol applies at most one.
+
+Tips, publishing fees and FastPass get the same protection
+(`PaymentService.settleEarlierAttempts`) while an earlier attempt for the same
+target is in doubt. A `COMPLETED` one does not block another, because repeating
+them is legitimate, but only if the buyer **knows** that it went through: the web
+stops asking after 90 s, and a payment may complete later. If one completed in the
+last 24 h and its outcome never reached the buyer (`buyerInformed` is not `true`),
+the next attempt is refused once with that news, however many there are, and the one
+after it goes ahead. A `COMPLETED` publishing payment **not delivered yet** is
+delivered right there before anything else is charged; if that fails, the new attempt
+is refused (`PAYMENT_IN_PROGRESS`). A live `PENDING` one, prepared and never submitted,
+is expired: only the last one prepared can be paid.
+The buyer is informed when `GET /api/payments/orders/{id}` returns `COMPLETED` to
+them, unless they had already tried to pay again: whatever window still asks then
+is not the one they are looking at.
+
+**Again right before charging.** Between `prepare` and the signature minutes go by,
+and two orders for the same target may exist at once. So `submit`, with the order
+already locked in `PROCESSING` and before sending anything, checks
+(`PaymentService.requireDeliverableOnce`):
+
+| Payment | What must hold |
+|---|---|
+| `ENTRY`, `COLLECTION` | Still published and not blocked by moderation. No other order of the buyer for it is `COMPLETED`, nor may still charge |
+| `PUBLISH_FAST_PASS` | The entity can still take the place, and no other open FastPass for it may still charge |
+| `PUBLISH_FEE` | The queue item still accepts fees. Fees add up, so other ones do not count |
+| `TIP` | Nothing: the payment itself is the delivery |
+| Pro plan (`PlanOrderService`) | No other order of the owner may still charge, or was completed in the last 15 minutes |
+
+*May still charge* means submitted and without a verdict (§5.4), or closed on an
+absence, not for good yet, after this order was prepared (one closed before was
+already weighed by `prepare`), unless both transactions exclude each other. Each order
+is locked before it looks at the others, so of two submitted at once at least one sees
+the other; if both do, neither is charged and the buyer can try again.
+
+A `PUBLISH_FEE` is built to expire when its block locks: the network itself refuses
+it from then on. With less than 60 s left it is not offered (`BLOCK_LOCKED`).
 
 > ✅ **H10 (2026-10-21).** The lookup filters by `targetType`
 > (`OrderRepository.findAllByTenantIdAndUserIdAndTargetTypeAndEntryId` /
@@ -654,6 +725,165 @@ reconcile against Horizon (complete, block as in-flight, or expire);
 > `targetType` and both failures were reachable from the UI. Proven against a
 > real mongod in `OrderRepositoryImplIntegrationTest` and at the `prepare`
 > level in `PaymentServicePrepareTipIsolationTest`.
+
+### 5.4 Reconciliation with the chain (PCI-01)
+
+`StellarTransactionService.verifyTransactionOnChain` answers what is **known**
+about the transaction of an order (`ChainVerdict`), and only a failure in the ledger
+or a proven absence closes it as unpaid:
+
+| Verdict | Meaning | Order |
+|---|---|---|
+| `CONFIRMED` | Applied, and it is the order's transaction | → `COMPLETED` |
+| `FAILED_ON_CHAIN` | In the ledger as failed: it moved no money and cannot be applied again | → `EXPIRED` + `chainVerdictAt` |
+| `NEVER_LANDED` | **Every configured node affirms, each on its own,** that it was not applied and never will be | → `EXPIRED` + `chainVerdictAt` + `nextReconcileAt` |
+| `NEVER_LANDED_NOT_UNANIMOUS` | **Two nodes affirm it**; no node has the tx, including those in cooldown, and none contradicts them, but another could not be asked or could not tell | The same, and until the closing is final a new payment has to exclude this one |
+| `UNDETERMINED` | Not visible, but its absence is not proven | Untouched, checked again |
+| `UNREADABLE` | No node gave a usable answer | Untouched, checked again; the cycle stops |
+
+**Not having the transaction is never proof.** That is also what a node says when it
+is behind, pruned its history or has a hole in it. The proof is the buyer's account
+(`AbsenceEvidence`): Stellar uses each sequence number of an account exactly once,
+in order, whether the transaction succeeds or fails. A node of this network that does
+not have the tx may affirm:
+
+| What the node shows | Counts as |
+|---|---|
+| In a ledger closed 120 s or more after `expiresAt`, the number is **still unused** | Proof |
+| **Another** transaction, which it shows, used the number | Proof |
+| The number was used, and it does not show by what | No proof, and it **cancels** every "still unused" from other nodes: it may have been this payment |
+| Anything else: behind, unreachable, "still unused" in an answer that does not name its ledger | Nothing |
+
+"Still unused" needs to know when: the account and its ledger come in the same answer
+(`Latest-Ledger`), so replicas of different height behind one URL cannot mix. A number
+already used stays used, so that answer counts with the header or without it. A
+provider that drops the header can only give the second proof.
+
+So a paid order can be closed only if two independent providers affirm at the same
+time a false state of the buyer's account. **Not even then is it final, nor enough to
+charge again.** Two rules keep that mistake from costing money:
+
+- **The closing is checked again** 1 h and 24 h after the absence was first proven, and
+  whenever the buyer comes back to pay before that. If the payment turns up, the order
+  is completed as any other and `PAYMENT_FOUND_AFTER_CLOSING` is logged.
+- **Until it is final, what decides the next charge is not the closing.** Closing an
+  order can be undone; charging the buyer again cannot. So a new payment is let through
+  only if the protocol makes both transactions exclude each other, whatever the nodes
+  say, or if **every** configured node affirms the absence at that moment
+  (`CLOSED_NOT_UNANIMOUSLY`, `closedUnnoticed`). Two false proofs are not enough: the
+  third node only has to not join them, even by being down.
+
+Who waits: somebody whose signed payment did not land and who pays again from another
+wallet, or after using that wallet for something else, while a node cannot affirm it.
+They are let through as soon as it can, and at the latest when the closing is final:
+24 h after the absence was **first proven**, which is minutes after the attempt unless
+the watchdog had been unable to settle it for long. Each attempt asks again, so a
+closing that every node affirmed yesterday may find one of them down today. Paying again
+at once from the same wallet needs no wait.
+
+After the last check the closing is final; if that check cannot be made, it is retried,
+and from 15 min later the order is reported as `PAYMENT_UNSETTLED`. `FAILED_ON_CHAIN` is
+final from the start: the ledger has the transaction.
+
+`PaymentReconciliationWatchdog` checks `orders` and `plan_orders` every 30 s until
+they are settled, without a limit of time or attempts. `nextReconcileAt` spaces
+the checks with age (each cycle up to 15 min, then 2 min, 10 min and 1 h), and
+`PROCESSING` and `FAILED` are scanned apart, so neither an order that cannot be
+settled nor a pile of refused ones holds back the others. Past 15 min it logs
+`PAYMENT_UNSETTLED`.
+
+`EXPIRED` orders are examined too while their closing is not final, 10 per cycle
+and collection; once none is due, the next scan is 10 min later.
+`PAYMENTS_REEXAMINE_EXPIRED=false` leaves out only the ones without
+`chainVerdictAt`, closed by earlier versions. A recovered purchase whose buyer had
+already paid for the same target logs `DUPLICATE_PAYMENT_DETECTED`: the access is
+one, the payments two.
+
+**History retention.** No configured provider keeps the ledgers for good. As of
+2026-12-29: Validation Cloud, 90 days; `horizon.stellar.org`, one year, a window
+that moves forward; `horizon.stellar.lobstr.co`, about a month. An unpaid order whose
+number is still unused is closed whatever its age, because the account is current
+state. These need a node that still has the ledgers of the payment: confirming a paid
+order, and closing an unpaid one whose number was used by another transaction or whose
+account no longer exists. Without one the order stays open: nothing is charged and
+nothing is taken for unpaid, `PAYMENT_UNSETTLED` keeps being logged, and it keeps
+blocking that buyer's next payment for the same target (any plan purchase of that
+owner, in `plan_orders`) unless the two exclude each other. It settles by itself once
+a provider with that history is in `STELLAR_HORIZON_URLS`. The same happens if the
+account has over 2,000 later transactions, which is as far back as it is read.
+
+`plan_orders` has `chainVerdictAt` and `nextReconcileAt` and the same verdicts,
+with three differences at `prepare`:
+
+- A `COMPLETED` order blocks a new one for 15 minutes only. Renewals are legitimate, but
+  right after a completion the owner may still believe it failed.
+- **A completed payment the owner may not know about is told before charging again:** the
+  next `prepare` is refused once with that news (`PREVIOUS_PAYMENT_COMPLETED`), and then
+  `ownerInformed` is `true`. One completed by the reconciliation is marked `false` in the
+  same write, because the answer to the owner did not say that it went through, and is
+  told however late they come back. One that was answered as completed is told for 24 h:
+  that answer may not have arrived (`admin-api` waits 45 s for it).
+- A new request supersedes any live `PENDING` order of another wallet or period.
+
+Duplicates are not reported there: a second payment extends the plan.
+
+### 5.5 Delivery, and recovery without traffic
+
+Whoever confirms a payment delivers it at once, and only then marks the order
+(`deliveredAt`). Each cycle of the watchdog asks for the `COMPLETED` orders without
+that mark (`findPaidAndNotDelivered`) and delivers them, for as long as it takes. A
+delivery repeated changes nothing: entitlements are one per right, and
+`publishing_queue_items.appliedOrderIds` keeps the ids of the orders each item already
+delivered, fees and FastPass alike. Apart from that, the watchdog keeps going through
+the whole history looking for purchases without an entitlement (H5).
+
+- **A fee confirmed after its block locked** was paid before the lock, because the
+  network took no more from then on, so it counts: the block is ranked when it is
+  published, and a fee that arrives later still puts its entry in order
+  (`reorderPublished`), touching nothing published after that block.
+- **A FastPass whose author queued the entry for free meanwhile** moves that item to
+  the earlier block it paid for, in one write and with the fees it already has.
+- **An author who cancels** a paid item, or withdraws the entry (unlisted, archived,
+  deleted) before its block is published, gives up what they bought. It is not
+  delivered again.
+- **An entry that moderation holds** when its block is published (in review, suspended,
+  rejected) keeps its place: the block goes on without it, and the entry is published on
+  top of the space once it may be. It is looked at again every ten minutes
+  (`publishing_queue_items.heldUntil`).
+
+**A space is never deleted.** Retiring one is archiving it (`status = ARCHIVED`,
+`allowPublishing = false`, what `admin-api` does), and a place already paid for in it is
+delivered all the same. Without its document in `spaces` a paid FastPass could not be
+delivered: it would be retried for ever (`SPACE_NOT_FOUND`), and somebody would have to
+put the document back.
+
+**No entry is left behind its block.** An entry may be added to a block while it is
+being locked or published, or the process may stop halfway. The scheduler releases
+every active item of a due block, frozen or not, and then looks for the ones left in
+a block already published (`findUnreleased`) and releases them too, in the order their
+fees bought.
+
+**Saving an entry never changes the spaces it is in.** `EntryRepositoryImpl.save`
+replaces the whole document, and whoever saves may have read it before it was published:
+it keeps the stored `spaceIds` and `spacePublishedAt`, which only `addSpacePublication`
+and `moveSpacePublication` write.
+
+**What was on sale is not cleaned up.** `DraftCleanupService` deletes abandoned drafts
+without files, but never an entry with `publishedAt`: its author may take it back to
+draft after selling it.
+
+**A Pro plan** is applied by `admin-api`, the only writer of `tenants`. The extension
+and the id of the order that paid for it are written together (`appliedPlanOrders`),
+only if nobody changed the plan since it was read, and the order is marked last
+(`appliedAt`). Its own sweep applies again any order without that mark. The one of the
+custom domains compares what is written with what Cloudflare serves: while the tenant is
+Pro, it reactivates a suspended domain and publishes again one that is missing.
+
+The timers live inside the service, which scales to zero and has no CPU between
+requests: without visitors nothing would run. `POST /api/internal/payments/reconcile`
+(header `X-Cleanup-Secret`) runs a full cycle within the request, for payments of every
+tenant and for the publication of blocks, and a Cloud Scheduler job has to call it every
+few minutes. **That job is part of the guarantee, not an optimisation.**
 
 ---
 

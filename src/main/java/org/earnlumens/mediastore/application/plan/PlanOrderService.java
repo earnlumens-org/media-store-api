@@ -1,7 +1,9 @@
 package org.earnlumens.mediastore.application.plan;
 
 import org.earnlumens.mediastore.application.payment.PaymentService;
+import org.earnlumens.mediastore.application.payment.PaymentService.ReconcileOutcome;
 import org.earnlumens.mediastore.application.payment.StellarTransactionService;
+import org.earnlumens.mediastore.application.payment.StellarTransactionService.ChainVerdict;
 import org.earnlumens.mediastore.domain.media.exception.OrderClosingUnavailableException;
 import org.earnlumens.mediastore.domain.media.exception.TxHashAlreadyConsumedException;
 import org.earnlumens.mediastore.domain.media.model.Order;
@@ -22,6 +24,7 @@ import org.earnlumens.mediastore.infrastructure.tenant.read.TenantConfigService;
 import org.earnlumens.mediastore.infrastructure.tenant.read.TenantReadModel;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.data.domain.Sort;
 import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
@@ -33,6 +36,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -68,8 +72,21 @@ public class PlanOrderService {
     private static final int ONCHAIN_VERIFY_MAX_ATTEMPTS = 10;
     private static final int ONCHAIN_VERIFY_CONFIRMED_ATTEMPTS = 4;
     private static final long ONCHAIN_VERIFY_DELAY_MS = 2_000L;
-    /** Grace after the tx window before a stuck PROCESSING order is finalized. */
-    private static final long RECONCILE_GRACE_SECONDS = 120L;
+
+    /**
+     * How long a completed payment keeps a new one from being prepared. Renewals
+     * are legitimate, but right after a completion the owner may still believe
+     * that it failed: the answer to their submit can be lost or inconclusive
+     * while the payment completes behind it.
+     */
+    private static final long JUST_PAID_MINUTES = 15L;
+
+    /**
+     * How far back a payment that was answered as completed is told again before
+     * charging: that answer may not have arrived. The panel stops waiting before a
+     * slow confirmation ends, and shows it as failed.
+     */
+    private static final long UNSEEN_COMPLETION_HOURS = 24L;
 
     public enum PlanPeriod { MONTHLY, YEARLY }
 
@@ -126,9 +143,11 @@ public class PlanOrderService {
 
         // Existing-order hygiene: reuse a live PENDING order for the same
         // period+wallet, expire stale ones, and never allow a second payment
-        // while a PROCESSING order could still land on-chain.
-        PlanOrderDocument reusable = processExistingOrders(tenantId, userId, period, buyerWallet);
+        // while an earlier one is not settled.
+        List<PlanOrderDocument> unsettled = new ArrayList<>();
+        PlanOrderDocument reusable = processExistingOrders(tenantId, userId, period, buyerWallet, unsettled);
         if (reusable != null) {
+            requireNoSecondPayment(unsettled, reusable.getUnsignedXdr());
             return toPrepareResponse(reusable);
         }
 
@@ -159,6 +178,7 @@ public class PlanOrderService {
 
         StellarTransactionService.BuildResult buildResult =
                 stellarTxService.buildTransaction(buyerWallet, totalXlm, splits, memo);
+        requireNoSecondPayment(unsettled, buildResult.unsignedXdr());
 
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
         PlanOrderDocument order = new PlanOrderDocument();
@@ -225,18 +245,33 @@ public class PlanOrderService {
             throw new IllegalStateException("Transaction hash already used by a completed order");
         }
 
+        // Last check before charging, with the order already locked: see
+        // PaymentService.requireDeliverableOnce.
+        if (anotherOrderMayCharge(order, now)) {
+            transition(orderId, OrderStatus.PROCESSING, OrderStatus.FAILED);
+            logger.warn("Plan payment refused before charging the owner: another order may charge them, orderId={}", orderId);
+            throw new IllegalStateException(PaymentService.PAYMENT_IN_PROGRESS);
+        }
+
         // 4. Submit and confirm on-chain — Horizon is the only source of truth.
         StellarTransactionService.SubmissionOutcome outcome = stellarTxService.submitTransaction(transaction);
         if (outcome == StellarTransactionService.SubmissionOutcome.REJECTED) {
             transition(orderId, OrderStatus.PROCESSING, OrderStatus.FAILED);
             throw new RuntimeException("Payment failed: transaction rejected by the Stellar network");
         }
-        boolean confirmed = confirmOnChainWithRetry(txHash, order,
+        ChainVerdict verdict = confirmOnChainWithRetry(txHash, order,
                 outcome == StellarTransactionService.SubmissionOutcome.UNKNOWN);
-        if (!confirmed) {
+        if (verdict.isUnpaidForGood()) {
             transition(orderId, OrderStatus.PROCESSING, OrderStatus.FAILED);
-            logger.error("Plan payment not confirmed on-chain: orderId={}, txHash={}", orderId, txHash);
-            throw new RuntimeException("Payment failed: transaction could not be confirmed on the Stellar network");
+            throw new RuntimeException("Payment failed: transaction rejected by the Stellar network");
+        }
+        if (verdict != ChainVerdict.CONFIRMED) {
+            // Not confirmed is not failed: the order stays PROCESSING and the
+            // reconciliation watchdog gets it to a verdict of the chain.
+            scheduleReconciliation(orderId, LocalDateTime.now(ZoneOffset.UTC));
+            logger.warn("Plan payment not confirmed yet, left to reconciliation: orderId={}, txHash={}, verdict={}",
+                    orderId, txHash, verdict);
+            return toStatusResponse(order);
         }
 
         // 5. CAS PROCESSING → COMPLETED, then hand off to admin-api (best effort —
@@ -244,7 +279,7 @@ public class PlanOrderService {
         // write enforces that the tx hash pays for a single COMPLETED plan order.
         final PlanOrderDocument completed;
         try {
-            completed = completeOrder(orderId, OrderStatus.PROCESSING, txHash);
+            completed = completeOrder(orderId, OrderStatus.PROCESSING, txHash, true);
         } catch (TxHashAlreadyConsumedException e) {
             transition(orderId, OrderStatus.PROCESSING, OrderStatus.FAILED);
             logger.error("{} — plan order replay blocked at completion: txHash={} already backs another "
@@ -252,7 +287,7 @@ public class PlanOrderService {
             throw new IllegalStateException("Transaction hash already used by a completed order");
         } catch (OrderClosingUnavailableException e) {
             // Confirmed on-chain but not completable right now: the order stays
-            // PROCESSING and the next prepare reconciles it.
+            // PROCESSING and reconciliation completes it.
             logger.error("{} — plan payment confirmed on-chain but not completed: orderId={}, txHash={}: {}",
                     PaymentService.CLOSING_UNAVAILABLE_MARKER, orderId, txHash, e.getMessage());
             return toStatusResponse(order);
@@ -287,16 +322,31 @@ public class PlanOrderService {
     }
 
     /**
-     * Handles pre-existing orders before creating a new one (subset of
-     * PaymentService.processExistingOrders — COMPLETED never blocks because
-     * renewals are legitimate repeat purchases).
+     * Handles pre-existing orders before creating a new one (same rules as
+     * PaymentService.processExistingOrders, except that a COMPLETED order only
+     * blocks for {@link #JUST_PAID_MINUTES}: renewals are legitimate repeat
+     * purchases). At most one PENDING order stays payable.
+     *
+     * @param unsettled receives the orders the new transaction must exclude
+     * @return a live PENDING order to reuse, or null
      */
-    private PlanOrderDocument processExistingOrders(String tenantId, String userId,
-                                                    PlanPeriod period, String buyerWallet) {
+    private PlanOrderDocument processExistingOrders(String tenantId, String userId, PlanPeriod period,
+                                                    String buyerWallet, List<PlanOrderDocument> unsettled) {
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
         List<PlanOrderDocument> open = repository.findByTenantIdAndOwnerOauthUserIdAndStatusIn(
                 tenantId, userId,
-                List.of(OrderStatus.PENDING.name(), OrderStatus.PROCESSING.name()));
+                List.of(OrderStatus.PENDING.name(), OrderStatus.PROCESSING.name(),
+                        OrderStatus.FAILED.name(), OrderStatus.EXPIRED.name()));
+        // After the listing: an order completed in between is missing there, but not here.
+        if (tellOfPaymentsNotSeen(tenantId, userId, now)) {
+            logger.info("New plan purchase refused once: the owner may not know that an earlier one went through, "
+                    + "tenantId={}", tenantId);
+            throw new IllegalStateException(PaymentService.PREVIOUS_PAYMENT_COMPLETED);
+        }
+        if (hasJustPaid(tenantId, userId, now)) {
+            logger.warn("New plan purchase refused right after a completed one: tenantId={}", tenantId);
+            throw new IllegalStateException(PaymentService.PAYMENT_IN_PROGRESS);
+        }
         PlanOrderDocument reusable = null;
         for (PlanOrderDocument existing : open) {
             if (OrderStatus.PENDING.name().equals(existing.getStatus())) {
@@ -304,103 +354,263 @@ public class PlanOrderService {
                 if (live && existing.getPeriod().equals(period.name())
                         && buyerWallet.equals(existing.getBuyerWallet())) {
                     reusable = existing;
-                } else if (!live) {
-                    transition(existing.getId(), OrderStatus.PENDING, OrderStatus.EXPIRED);
+                } else if (!transition(existing.getId(), OrderStatus.PENDING, OrderStatus.EXPIRED)) {
+                    // Stale, or superseded by this request: it must not stay payable.
+                    // It left PENDING meanwhile, so it may have just been submitted.
+                    throw new IllegalStateException(PaymentService.PAYMENT_IN_PROGRESS);
                 }
-            } else { // PROCESSING — reconcile against the chain before deciding.
-                if (existing.getStellarTxHash() != null
-                        && stellarTxService.verifyTransactionOnChain(existing.getStellarTxHash(), toFacade(existing))) {
-                    final PlanOrderDocument completed;
-                    try {
-                        completed = completeOrder(existing.getId(), OrderStatus.PROCESSING,
-                                existing.getStellarTxHash());
-                    } catch (TxHashAlreadyConsumedException e) {
-                        // This payment already paid for a plan once: the order is
-                        // closed without effect and a new purchase may proceed.
-                        logger.error("{} — plan order reconciliation: txHash={} already backs another "
-                                + "COMPLETED plan order — expiring orderId={}",
-                                PaymentService.TX_HASH_CONSUMED_MARKER, existing.getStellarTxHash(), existing.getId());
-                        transition(existing.getId(), OrderStatus.PROCESSING, OrderStatus.EXPIRED);
-                        continue;
-                    } catch (OrderClosingUnavailableException e) {
-                        // Paid on-chain, not completed yet: never open a second purchase.
-                        logger.error("{} — plan order reconciliation: payment confirmed on-chain but not "
-                                + "completed: orderId={}: {}", PaymentService.CLOSING_UNAVAILABLE_MARKER,
-                                existing.getId(), e.getMessage());
-                        throw new IllegalStateException("PAYMENT_IN_PROGRESS");
+                continue;
+            }
+            if (OrderStatus.EXPIRED.name().equals(existing.getStatus()) && !isClosingNotFinal(existing)) {
+                continue; // never submitted, or settled for good
+            }
+            switch (reconcile(existing)) {
+                case FINALIZED_NOT_ON_CHAIN -> { /* closed as unpaid — a new purchase may proceed */ }
+                case CLOSED_NOT_UNANIMOUSLY -> unsettled.add(existing);
+                // COMPLETED: the owner came back to pay for what was already paid.
+                // Stop here; once they see the plan applied, a renewal is a new decision.
+                case COMPLETED, CLOSING_UNAVAILABLE ->
+                        throw new IllegalStateException(PaymentService.PAYMENT_IN_PROGRESS);
+                case IN_FLIGHT, UNREADABLE -> {
+                    if (OrderStatus.PROCESSING.name().equals(existing.getStatus())) {
+                        throw new IllegalStateException(PaymentService.PAYMENT_IN_PROGRESS);
                     }
-                    if (completed != null) {
-                        logger.warn("Plan order reconciliation: recovered confirmed payment orderId={}", existing.getId());
-                        notifyApply(existing.getId());
-                    }
-                    continue; // plan paid & applied — a NEW order (renewal) may proceed.
-                }
-                boolean windowClosed = existing.getExpiresAt() == null
-                        || !existing.getExpiresAt().plusSeconds(RECONCILE_GRACE_SECONDS).isAfter(now);
-                if (windowClosed) {
-                    transition(existing.getId(), OrderStatus.PROCESSING, OrderStatus.EXPIRED);
-                } else {
-                    // A submit may be in flight — blocking here prevents double payment.
-                    throw new IllegalStateException("PAYMENT_IN_PROGRESS");
+                    unsettled.add(existing);
                 }
             }
         }
         return reusable;
     }
 
-    private boolean confirmOnChainWithRetry(String txHash, PlanOrderDocument order, boolean ambiguousOutcome) {
+    /**
+     * Whether the owner may not know that a payment of theirs went through, and
+     * they are told now: it is refused only once, and paying again is then their
+     * decision. One confirmed behind their back, after an answer that did not say
+     * so, is told however late they come back; one that was answered as completed,
+     * for {@link #UNSEEN_COMPLETION_HOURS}.
+     */
+    private boolean tellOfPaymentsNotSeen(String tenantId, String userId, LocalDateTime now) {
+        return mongoTemplate.updateMulti(Query.query(Criteria.where("tenantId").is(tenantId)
+                        .and("ownerOauthUserId").is(userId)
+                        .and("status").is(OrderStatus.COMPLETED.name())
+                        .orOperator(Criteria.where("ownerInformed").is(false),
+                                Criteria.where("ownerInformed").is(null)
+                                        .and("completedAt").gt(now.minusHours(UNSEEN_COMPLETION_HOURS)))),
+                new Update().set("ownerInformed", true), PlanOrderDocument.class).getModifiedCount() > 0;
+    }
+
+    private boolean hasJustPaid(String tenantId, String userId, LocalDateTime now) {
+        return mongoTemplate.exists(Query.query(Criteria.where("tenantId").is(tenantId)
+                .and("ownerOauthUserId").is(userId)
+                .and("status").is(OrderStatus.COMPLETED.name())
+                .and("completedAt").gt(now.minusMinutes(JUST_PAID_MINUTES))), PlanOrderDocument.class);
+    }
+
+    /** Whether the owner has just paid, or another submitted order of theirs could still be applied besides this one. */
+    private boolean anotherOrderMayCharge(PlanOrderDocument order, LocalDateTime now) {
+        List<PlanOrderDocument> submitted = repository.findByTenantIdAndOwnerOauthUserIdAndStatusIn(
+                order.getTenantId(), order.getOwnerOauthUserId(),
+                List.of(OrderStatus.PROCESSING.name(), OrderStatus.FAILED.name(), OrderStatus.EXPIRED.name()));
+        LocalDateTime preparedAt = order.getExpiresAt().minusSeconds(stellarConfig.getTxTimeoutSeconds());
+        return hasJustPaid(order.getTenantId(), order.getOwnerOauthUserId(), now) || submitted.stream()
+                .filter(o -> !o.getId().equals(order.getId()))
+                .filter(o -> !OrderStatus.EXPIRED.name().equals(o.getStatus()) || isClosingNotFinal(o)
+                        && PaymentService.closedUnnoticed(o.getChainVerdictAt(), preparedAt))
+                .anyMatch(o -> !stellarTxService.areMutuallyExclusive(o.getUnsignedXdr(), order.getUnsignedXdr()));
+    }
+
+    /** See PaymentService.requireNoSecondPayment. */
+    private void requireNoSecondPayment(List<PlanOrderDocument> unsettled, String unsignedXdr) {
+        for (PlanOrderDocument order : unsettled) {
+            if (!stellarTxService.areMutuallyExclusive(order.getUnsignedXdr(), unsignedXdr)) {
+                logger.warn("New plan purchase refused while an earlier payment is unsettled: orderId={}, txHash={}",
+                        order.getId(), order.getStellarTxHash());
+                throw new IllegalStateException(PaymentService.PAYMENT_IN_PROGRESS);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ reconciliation
+
+    /**
+     * Plan orders that reached submission, have no settled payment and are due
+     * for a check: same rules as {@code OrderRepository.findAwaitingChainVerdict}.
+     */
+    public List<PlanOrderDocument> findAwaitingChainVerdict(LocalDateTime now, LocalDateTime windowClosedBefore,
+                                                            int limit) {
+        return findDue(new Criteria().orOperator(
+                Criteria.where("status").is(OrderStatus.FAILED.name()),
+                Criteria.where("status").is(OrderStatus.PROCESSING.name()).and("expiresAt").lt(windowClosedBefore),
+                Criteria.where("status").is(OrderStatus.PROCESSING.name()).and("nextReconcileAt").ne(null)), now, limit);
+    }
+
+    /** Closed plan orders due for a check: same rules as {@code OrderRepository.findExpiredToCheckAgain}. */
+    public List<PlanOrderDocument> findExpiredToCheckAgain(LocalDateTime now, boolean includeWithoutVerdict,
+                                                           int limit) {
+        Criteria notFinal = Criteria.where("status").is(OrderStatus.EXPIRED.name())
+                .and("signedXdr").ne(null)
+                .orOperator(Criteria.where("chainVerdictAt").is(null), Criteria.where("nextReconcileAt").ne(null));
+        return findDue(includeWithoutVerdict ? notFinal : notFinal.and("chainVerdictAt").ne(null), now, limit);
+    }
+
+    private List<PlanOrderDocument> findDue(Criteria awaiting, LocalDateTime now, int limit) {
+        Criteria due = new Criteria().orOperator(
+                Criteria.where("nextReconcileAt").is(null), Criteria.where("nextReconcileAt").lte(now));
+        return mongoTemplate.find(
+                Query.query(new Criteria().andOperator(awaiting, due))
+                        .with(Sort.by(Sort.Direction.ASC, "nextReconcileAt", "expiresAt"))
+                        .limit(limit),
+                PlanOrderDocument.class);
+    }
+
+    public void scheduleReconciliation(String orderId, LocalDateTime nextReconcileAt) {
+        mongoTemplate.updateFirst(Query.query(Criteria.where("_id").is(orderId)),
+                new Update().set("nextReconcileAt", nextReconcileAt), PlanOrderDocument.class);
+    }
+
+    /**
+     * Gets a submitted plan order to the state the chain dictates (see
+     * PaymentService.reconcileOrder): paid → COMPLETED and applied; proven
+     * unpaid → EXPIRED; otherwise untouched.
+     */
+    public ReconcileOutcome reconcile(PlanOrderDocument order) {
+        OrderStatus status = OrderStatus.valueOf(order.getStatus());
+        if (status != OrderStatus.PROCESSING && status != OrderStatus.FAILED
+                && !(status == OrderStatus.EXPIRED && isClosingNotFinal(order))) {
+            throw new IllegalArgumentException(
+                    "Only submitted plan orders without a final verdict can be reconciled (orderId="
+                            + order.getId() + ", status=" + status + ")");
+        }
+        String orderId = order.getId();
+        String txHash = order.getStellarTxHash();
+        ChainVerdict verdict = stellarTxService.verifyTransactionOnChain(txHash, toFacade(order));
+        if (verdict == ChainVerdict.CONFIRMED) {
+            final PlanOrderDocument completed;
+            try {
+                completed = completeOrder(orderId, status, txHash, false);
+            } catch (TxHashAlreadyConsumedException e) {
+                // This payment already paid for a plan once: closed without effect.
+                logger.error("{} — plan order reconciliation: txHash={} already backs another COMPLETED plan "
+                        + "order — expiring orderId={}", PaymentService.TX_HASH_CONSUMED_MARKER, txHash, orderId);
+                closeUnpaid(orderId, status, LocalDateTime.now(ZoneOffset.UTC), null);
+                return ReconcileOutcome.FINALIZED_NOT_ON_CHAIN;
+            } catch (OrderClosingUnavailableException e) {
+                logger.error("{} — plan order reconciliation: payment confirmed on-chain but not completed: "
+                        + "orderId={}: {}", PaymentService.CLOSING_UNAVAILABLE_MARKER, orderId, e.getMessage());
+                return ReconcileOutcome.CLOSING_UNAVAILABLE;
+            }
+            if (completed == null) {
+                return ReconcileOutcome.IN_FLIGHT; // another thread moved it; the next check sees the result
+            }
+            logger.warn("Plan order reconciliation: recovered confirmed payment orderId={}, previousStatus={}",
+                    orderId, status);
+            if (order.getChainVerdictAt() != null) {
+                logger.error("{} planOrderId={} txHash={} closedAt={}: the Horizon nodes had given a false proof of "
+                        + "absence", PaymentService.FOUND_AFTER_CLOSING_MARKER, orderId, txHash, order.getChainVerdictAt());
+            }
+            notifyApply(orderId);
+            return ReconcileOutcome.COMPLETED;
+        }
+        if (!verdict.isUnpaidForGood()) {
+            return verdict == ChainVerdict.UNREADABLE ? ReconcileOutcome.UNREADABLE : ReconcileOutcome.IN_FLIGHT;
+        }
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
+        LocalDateTime provenAt = order.getChainVerdictAt() != null ? order.getChainVerdictAt() : now;
+        LocalDateTime nextCheck = PaymentService.nextAbsenceCheck(verdict, provenAt, now);
+        ReconcileOutcome closed = PaymentService.closingOutcome(verdict, nextCheck);
+        if (!closeUnpaid(orderId, status, provenAt, nextCheck)) {
+            return PaymentService.afterLosingTheClosing(repository.findById(orderId)
+                    .map(o -> OrderStatus.valueOf(o.getStatus())).orElse(null), closed);
+        }
+        logger.info("Plan order closed as unpaid: orderId={}, txHash={}, verdict={}", orderId, txHash, verdict);
+        return closed;
+    }
+
+    /** See {@code OrderRepository.tryCloseUnpaid}. */
+    private boolean closeUnpaid(String orderId, OrderStatus from, LocalDateTime verdictAt, LocalDateTime nextCheckAt) {
+        Query q = Query.query(Criteria.where("_id").is(orderId).and("status").is(from.name()));
+        Update closing = new Update()
+                .set("status", OrderStatus.EXPIRED.name())
+                .set("chainVerdictAt", verdictAt);
+        if (nextCheckAt != null) {
+            closing.set("nextReconcileAt", nextCheckAt);
+        } else {
+            closing.unset("nextReconcileAt");
+        }
+        return mongoTemplate.updateFirst(q, closing, PlanOrderDocument.class).getMatchedCount() == 1;
+    }
+
+    private static boolean isClosingNotFinal(PlanOrderDocument order) {
+        return PaymentService.isClosingNotFinal(
+                order.getSignedXdr(), order.getChainVerdictAt(), order.getNextReconcileAt());
+    }
+
+    /** Mirrors PaymentService.confirmOnChainWithRetry. */
+    private ChainVerdict confirmOnChainWithRetry(String txHash, PlanOrderDocument order, boolean ambiguousOutcome) {
         int attempts = ambiguousOutcome ? ONCHAIN_VERIFY_MAX_ATTEMPTS : ONCHAIN_VERIFY_CONFIRMED_ATTEMPTS;
         Order facade = toFacade(order);
+        ChainVerdict verdict = ChainVerdict.UNREADABLE;
         for (int i = 0; i < attempts; i++) {
             if (i > 0) {
                 try {
                     Thread.sleep(ONCHAIN_VERIFY_DELAY_MS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    return false;
+                    return verdict;
                 }
             }
-            if (stellarTxService.verifyTransactionOnChain(txHash, facade)) {
-                return true;
+            verdict = stellarTxService.verifyTransactionOnChain(txHash, facade);
+            if (verdict == ChainVerdict.CONFIRMED || verdict.isUnpaidForGood()) {
+                return verdict;
             }
         }
-        return false;
+        return verdict;
     }
 
     /**
      * Adapter so the plan order can flow through the exact XDR-verification and
      * on-chain-confirmation code paths audited for content purchases (they only
-     * read hash, buyer wallet, memo, amount and split snapshot).
+     * read hash, prepared transaction, buyer wallet, memo, amount, expiry and split snapshot).
      */
     private Order toFacade(PlanOrderDocument doc) {
         Order facade = new Order();
         facade.setId(doc.getId());
         facade.setStellarTxHash(doc.getStellarTxHash());
         facade.setBuyerWallet(doc.getBuyerWallet());
+        facade.setUnsignedXdr(doc.getUnsignedXdr());
         facade.setMemo(doc.getMemo());
         facade.setAmountXlm(doc.getAmountXlm());
+        facade.setExpiresAt(doc.getExpiresAt());
         facade.setPaymentSplits(List.of(
                 new PaymentSplit(platformConfig.getWallet(), SplitRole.PLATFORM, ONE_HUNDRED)));
         return facade;
     }
 
-    private void transition(String orderId, OrderStatus from, OrderStatus to) {
+    /** @return whether the order was still in {@code from} */
+    private boolean transition(String orderId, OrderStatus from, OrderStatus to) {
         Query q = Query.query(Criteria.where("_id").is(orderId).and("status").is(from.name()));
-        mongoTemplate.findAndModify(q, new Update().set("status", to.name()), RETURN_NEW, PlanOrderDocument.class);
+        return mongoTemplate.findAndModify(q, new Update().set("status", to.name()), RETURN_NEW,
+                PlanOrderDocument.class) != null;
     }
 
     /**
      * Completes the order through the one write that enforces hash uniqueness
      * (EL-PAY-001); the hash is stored in its canonical form.
      *
+     * @param ownerIsWaiting whether the owner gets this outcome as the answer to their payment
      * @return the completed order, or {@code null} when it was no longer in {@code from}
      */
-    private PlanOrderDocument completeOrder(String orderId, OrderStatus from, String txHash) {
+    private PlanOrderDocument completeOrder(String orderId, OrderStatus from, String txHash, boolean ownerIsWaiting) {
         Query q = Query.query(Criteria.where("_id").is(orderId).and("status").is(from.name()));
         Update u = new Update()
                 .set("status", OrderStatus.COMPLETED.name())
                 .set("stellarTxHash", CompletedTxHashIndex.canonical(txHash))
-                .set("completedAt", LocalDateTime.now(ZoneOffset.UTC));
+                .set("completedAt", LocalDateTime.now(ZoneOffset.UTC))
+                .unset("chainVerdictAt")
+                .unset("nextReconcileAt");
+        if (!ownerIsWaiting) {
+            u.set("ownerInformed", false);
+        }
         return completedOrderClosing
                 .complete(CompletedTxHashIndex.PLAN_ORDERS, orderId, q, u, PlanOrderDocument.class)
                 .orElse(null);

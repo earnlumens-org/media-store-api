@@ -34,12 +34,6 @@ public interface OrderMongoRepository extends MongoRepository<OrderEntity, Strin
 
     // ── Payment reconciliation watchdog queries (deliberately cross-tenant) ──
 
-    /** Orders in a status whose tx window closed before the cutoff (stale PROCESSING detection). */
-    List<OrderEntity> findByStatusAndExpiresAtBefore(String status, LocalDateTime cutoff, Pageable pageable);
-
-    /** Orders in a status (FAILED re-check scan). */
-    List<OrderEntity> findByStatus(String status, Pageable pageable);
-
     /** Recently completed orders (missing-entitlement repair scan). */
     List<OrderEntity> findByStatusAndCompletedAtAfter(String status, LocalDateTime cutoff, Pageable pageable);
 }

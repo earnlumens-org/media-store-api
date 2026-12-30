@@ -1,5 +1,7 @@
 package org.earnlumens.mediastore.application.payment;
 
+import org.earnlumens.mediastore.application.payment.StellarTransactionService.ChainVerdict;
+import org.earnlumens.mediastore.application.publishing.PublishingQueueService;
 import org.earnlumens.mediastore.domain.media.dto.request.PreparePaymentRequest;
 import org.earnlumens.mediastore.domain.media.dto.request.PrepareFastPassRequest;
 import org.earnlumens.mediastore.domain.media.dto.request.PreparePublishFeeRequest;
@@ -14,6 +16,8 @@ import org.earnlumens.mediastore.domain.media.repository.CollectionRepository;
 import org.earnlumens.mediastore.domain.media.repository.EntitlementRepository;
 import org.earnlumens.mediastore.domain.media.repository.EntryRepository;
 import org.earnlumens.mediastore.domain.media.repository.OrderRepository;
+import org.earnlumens.mediastore.domain.publishing.model.PublishingEntityType;
+import org.earnlumens.mediastore.domain.publishing.model.PublishingQueueItem;
 import org.earnlumens.mediastore.infrastructure.config.StellarConfig;
 import org.earnlumens.mediastore.infrastructure.external.pricing.XlmUsdPriceService;
 import org.earnlumens.mediastore.infrastructure.franchise.read.FranchiseReadModel;
@@ -31,12 +35,17 @@ import org.earnlumens.mediastore.infrastructure.config.PlatformConfig;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Orchestrates the two-phase payment flow:
@@ -82,19 +91,52 @@ public class PaymentService {
     private static final int ONCHAIN_VERIFY_CONFIRMED_ATTEMPTS = 4;
     private static final long ONCHAIN_VERIFY_DELAY_MS = 2_000L;
 
+    /** A priority fee is not offered with less time than this to sign it before its block locks. */
+    private static final long MIN_SECONDS_TO_SIGN = 60L;
+
     /**
      * Safety margin after an order's tx window ({@code expiresAt} = timebounds
-     * maxTime) before reconciliation may issue a final verdict. Covers ledger
-     * close lag plus the worst-case lifetime of an in-flight submit thread, so
-     * the watchdog never races a live submission.
+     * maxTime) before reconciliation looks at a PROCESSING order nobody released.
+     * Not a verdict by itself: closing an order as unpaid takes proof from the
+     * ledger ({@link StellarTransactionService#verifyTransactionOnChain}), so a
+     * submit thread that outlives this margin cannot lose a payment.
      */
-    static final long RECONCILE_GRACE_SECONDS = 120L;
+    static final long RECONCILE_GRACE_SECONDS = StellarTransactionService.SETTLEMENT_GRACE_SECONDS;
+
+    /** Error code (409): an earlier payment for the same content is not settled yet. */
+    public static final String PAYMENT_IN_PROGRESS = "PAYMENT_IN_PROGRESS";
+
+    /**
+     * Error (409) of the payments that may be repeated: an earlier one went
+     * through and the buyer had not been told. Shown as it is by the web.
+     */
+    public static final String PREVIOUS_PAYMENT_COMPLETED =
+            "Your previous payment went through. Pay again only if you want to make another one.";
+
+    /** How far back a completed payment the buyer does not know about is still told before charging again. */
+    private static final Duration UNSEEN_COMPLETION_LOOKBACK = Duration.ofDays(1);
+
+    /** The payments a buyer may legitimately repeat for the same target. */
+    private static final Set<TargetType> REPEATABLE =
+            EnumSet.of(TargetType.TIP, TargetType.PUBLISH_FEE, TargetType.PUBLISH_FAST_PASS);
+
+    /** When an order closed because its transaction was absent is looked at for the last time. */
+    static final Duration LAST_ABSENCE_CHECK = Duration.ofDays(1);
+
+    /** All the looks at such an order, counted from the closing. */
+    private static final List<Duration> ABSENCE_CHECKS = List.of(Duration.ofHours(1), LAST_ABSENCE_CHECK);
 
     /** Stable log marker: a completion was refused because the tx hash already backs a COMPLETED order. */
     public static final String TX_HASH_CONSUMED_MARKER = "TX_HASH_ALREADY_CONSUMED";
 
     /** Stable log marker: a confirmed payment could not be completed (uniqueness guarantee not in place). */
     public static final String CLOSING_UNAVAILABLE_MARKER = "ORDER_CLOSING_UNAVAILABLE";
+
+    /** Stable log marker: a payment turned up although its order had been closed on a proof of absence. */
+    public static final String FOUND_AFTER_CLOSING_MARKER = "PAYMENT_FOUND_AFTER_CLOSING";
+
+    /** Stable log marker: the buyer has two completed payments for the same content, which must never happen. */
+    public static final String DUPLICATE_PAYMENT_MARKER = "DUPLICATE_PAYMENT_DETECTED";
 
     private final EntryRepository entryRepository;
     private final CollectionRepository collectionRepository;
@@ -107,7 +149,7 @@ public class PaymentService {
     private final TenantConfigService tenantConfigService;
     private final FranchiseReadRepository franchiseReadRepository;
     private final org.earnlumens.mediastore.infrastructure.reseller.ResellerLinkRepository resellerLinkRepository;
-    private final org.earnlumens.mediastore.application.publishing.PublishingQueueService publishingQueueService;
+    private final PublishingQueueService publishingQueueService;
 
     public PaymentService(EntryRepository entryRepository,
                           CollectionRepository collectionRepository,
@@ -120,7 +162,7 @@ public class PaymentService {
                           TenantConfigService tenantConfigService,
                           FranchiseReadRepository franchiseReadRepository,
                           org.earnlumens.mediastore.infrastructure.reseller.ResellerLinkRepository resellerLinkRepository,
-                          org.earnlumens.mediastore.application.publishing.PublishingQueueService publishingQueueService) {
+                          PublishingQueueService publishingQueueService) {
         this.entryRepository = entryRepository;
         this.collectionRepository = collectionRepository;
         this.orderRepository = orderRepository;
@@ -162,6 +204,9 @@ public class PaymentService {
         BigDecimal xlmUsdRate = null;
         String priceCurrency;
         List<PaymentSplit> targetSplits;
+        // Earlier orders for the same content: one to reuse, and those whose
+        // payment is not settled yet.
+        ExistingOrders existing;
         // The purchased entry, kept in scope so reseller attribution can read its
         // live commission after the franchise block. Null for collection buys.
         Entry purchasedEntry = null;
@@ -174,9 +219,7 @@ public class PaymentService {
             if (!collection.isPaid()) {
                 throw new IllegalArgumentException("Collection is not paid content");
             }
-            if (collection.getStatus() != CollectionStatus.PUBLISHED) {
-                throw new IllegalArgumentException("Collection is not published");
-            }
+            requireOnSale(collection);
             if (userId.equals(collection.getUserId())) {
                 throw new IllegalArgumentException("Cannot purchase your own content");
             }
@@ -214,9 +257,10 @@ public class PaymentService {
             // collection are context, not purchases (H10).
             List<Order> existingOrders = orderRepository.findAllByTenantIdAndUserIdAndTargetTypeAndCollectionId(
                     tenantId, userId, TargetType.COLLECTION, collectionId);
-            Order reusableOrder = processExistingOrders(existingOrders);
-            if (reusableOrder != null) {
-                return toResponse(reusableOrder);
+            existing = processExistingOrders(existingOrders);
+            if (existing.reusable() != null) {
+                requireNoSecondPayment(existing, existing.reusable().getUnsignedXdr());
+                return toResponse(existing.reusable());
             }
         } else {
             // ── Entry purchase (existing logic) ──
@@ -227,9 +271,7 @@ public class PaymentService {
             if (!entry.isPaid()) {
                 throw new IllegalArgumentException("Entry is not paid content");
             }
-            if (entry.getStatus() != EntryStatus.PUBLISHED) {
-                throw new IllegalArgumentException("Entry is not published");
-            }
+            requireOnSale(entry);
             if (userId.equals(entry.getUserId())) {
                 throw new IllegalArgumentException("Cannot purchase your own content");
             }
@@ -269,9 +311,10 @@ public class PaymentService {
             // entry are context, not purchases (H10).
             List<Order> existingOrders = orderRepository.findAllByTenantIdAndUserIdAndTargetTypeAndEntryId(
                     tenantId, userId, TargetType.ENTRY, entryId);
-            Order reusableOrder = processExistingOrders(existingOrders);
-            if (reusableOrder != null) {
-                return toResponse(reusableOrder);
+            existing = processExistingOrders(existingOrders);
+            if (existing.reusable() != null) {
+                requireNoSecondPayment(existing, existing.reusable().getUnsignedXdr());
+                return toResponse(existing.reusable());
             }
         }
 
@@ -327,6 +370,7 @@ public class PaymentService {
         // Build the unsigned Stellar transaction
         StellarTransactionService.BuildResult buildResult =
                 stellarTxService.buildTransaction(buyerWallet, totalXlm, splits, memo);
+        requireNoSecondPayment(existing, buildResult.unsignedXdr());
 
         // Persist PENDING order
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
@@ -387,8 +431,8 @@ public class PaymentService {
      *       wallet the creator has used on any of their content).</li>
      *   <li>The same commission scale applies (platform / tenant / franchise),
      *       carved exactly like a purchase via {@link #buildFullSplits}.</li>
-     *   <li>No duplicate-purchase blocking (tips may be repeated) and NO
-     *       entitlement is granted.</li>
+     *   <li>No duplicate-purchase blocking (tips may be repeated, once the
+     *       earlier attempt is settled) and NO entitlement is granted.</li>
      *   <li>A creator cannot tip their own content.</li>
      * </ul>
      */
@@ -442,6 +486,10 @@ public class PaymentService {
             throw new IllegalArgumentException("Cannot tip your own content");
         }
 
+        ExistingOrders earlier = settleEarlierAttempts(tenantId, userId, TargetType.TIP, isCollectionTip
+                ? o -> collectionId.equals(o.getCollectionId())
+                : o -> entryId.equals(o.getEntryId()));
+
         String creatorWallet = resolveCreatorTipWallet(tenantId, creatorUserId, contentOwnWallet);
         if (creatorWallet == null) {
             throw new IllegalArgumentException("CREATOR_TIPS_UNAVAILABLE");
@@ -493,6 +541,7 @@ public class PaymentService {
 
         StellarTransactionService.BuildResult buildResult =
                 stellarTxService.buildTransaction(buyerWallet, totalXlm, splits, memo);
+        requireNoSecondPayment(earlier, buildResult.unsignedXdr());
 
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
         LocalDateTime expiresAt = now.plusSeconds(stellarConfig.getTxTimeoutSeconds());
@@ -553,12 +602,17 @@ public class PaymentService {
             throw new IllegalArgumentException("FEE_AMOUNT_INVALID");
         }
 
+        ExistingOrders earlier = settleEarlierAttempts(tenantId, userId, TargetType.PUBLISH_FEE,
+                o -> item.getId().equals(o.getPublishQueueItemId()));
+
         List<PaymentSplit> splits = buildPublishingSplits(tenantId);
         validateSplitWalletsActive(splits, tenantId, "PUBLISH_FEE", request.queueItemId());
 
         String memo = "PUBLISH FEE: " + formatXlmForMemo(amountXlm) + " XLM";
+        long timeoutSeconds = secondsToPayFee(item);
         StellarTransactionService.BuildResult buildResult =
-                stellarTxService.buildTransaction(request.buyerWallet(), amountXlm, splits, memo);
+                stellarTxService.buildTransaction(request.buyerWallet(), amountXlm, splits, memo, timeoutSeconds);
+        requireNoSecondPayment(earlier, buildResult.unsignedXdr());
 
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
         Order order = new Order();
@@ -572,7 +626,7 @@ public class PaymentService {
         order.setIntegrityHash(buildResult.integrityHash());
         order.setStellarTxHash(buildResult.txHash());
         order.setStatus(OrderStatus.PENDING);
-        order.setExpiresAt(now.plusSeconds(stellarConfig.getTxTimeoutSeconds()));
+        order.setExpiresAt(now.plusSeconds(timeoutSeconds));
         order.setPaymentSplits(splits);
         order.setTargetType(TargetType.PUBLISH_FEE);
         order.setPublishQueueItemId(item.getId());
@@ -587,6 +641,24 @@ public class PaymentService {
     }
 
     /**
+     * A fee buys a position in a block, and the block stops taking them when it
+     * locks: the transaction expires at that moment, so the network itself cannot
+     * charge a fee that arrives too late to count.
+     */
+    private long secondsToPayFee(PublishingQueueItem item) {
+        long timeout = stellarConfig.getTxTimeoutSeconds();
+        if (item.getBlockPublishAt() == null) {
+            return timeout;
+        }
+        long untilLock = Duration.between(LocalDateTime.now(ZoneOffset.UTC),
+                item.getBlockPublishAt().minusSeconds(PublishingQueueService.LOCK_LEAD_SECONDS)).toSeconds();
+        if (untilLock < MIN_SECONDS_TO_SIGN) {
+            throw new IllegalStateException("BLOCK_LOCKED");
+        }
+        return Math.min(timeout, untilLock);
+    }
+
+    /**
      * Phase 1 for a FastPass (requirement 7): validates the entity/space and
      * that the base slots are sold out, prices the pass from the space's USD
      * config (default $2) converted at the locked XLM/USD rate, and builds
@@ -594,15 +666,18 @@ public class PaymentService {
      */
     public PreparePaymentResponse prepareFastPass(String tenantId, String userId,
                                                   PrepareFastPassRequest request) {
-        org.earnlumens.mediastore.domain.publishing.model.PublishingEntityType entityType;
+        PublishingEntityType entityType;
         try {
-            entityType = org.earnlumens.mediastore.domain.publishing.model.PublishingEntityType
-                    .valueOf(request.entityType());
+            entityType = PublishingEntityType.valueOf(request.entityType());
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("ENTITY_TYPE_NOT_SUPPORTED");
         }
         var space = publishingQueueService.requireFastPassTarget(
                 tenantId, userId, entityType, request.entityId(), request.spaceId());
+        ExistingOrders earlier = settleEarlierAttempts(tenantId, userId, TargetType.PUBLISH_FAST_PASS,
+                o -> request.spaceId().equals(o.getPublishSpaceId())
+                        && request.entityId().equals(o.getPublishEntityId())
+                        && entityType.name().equals(o.getPublishEntityType()));
 
         BigDecimal amountUsd = space.effectiveFastPassPriceUsd().setScale(2, RoundingMode.HALF_UP);
         var snapshot = xlmUsdPriceService.getPrice();
@@ -621,6 +696,7 @@ public class PaymentService {
         String memo = "FASTPASS: " + formatXlmForMemo(totalXlm) + " XLM";
         StellarTransactionService.BuildResult buildResult =
                 stellarTxService.buildTransaction(request.buyerWallet(), totalXlm, splits, memo);
+        requireNoSecondPayment(earlier, buildResult.unsignedXdr());
 
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
         Order order = new Order();
@@ -767,25 +843,36 @@ public class PaymentService {
     }
 
     /**
-     * Process existing orders for the same buyer + target before creating a new one.
+     * What earlier orders for the same buyer + target mean for a new purchase.
+     *
+     * @param reusable  a live PENDING order to hand back instead of building another, or null
+     * @param unsettled orders whose tx was refused or not confirmed, but could still be applied
+     */
+    private record ExistingOrders(Order reusable, List<Order> unsettled) {}
 
+    /**
+     * Process existing orders for the same buyer + target before creating a new one.
+     *
      * <ul>
      *   <li>COMPLETED — self-heals a missing entitlement (crash between completion
      *       and grant), then rejects with "Content already purchased".</li>
      *   <li>PENDING (non-expired) — reused (same XDR, no new tx).</li>
-     *   <li>PROCESSING — reconciled against the chain: if the tx landed the order
-     *       is completed + entitled (rejects as purchased); if the tx window is
-     *       still open the prepare is blocked (a submit may be in flight — creating
-     *       a new order here is the double-payment path); if the window closed
-     *       without landing the order is expired and a new one is allowed.</li>
-     *   <li>FAILED — reconciled against the chain: a late-landing tx is promoted to
-     *       COMPLETED + entitlement (rejects as purchased); otherwise the order is
-     *       recycled to EXPIRED and a new purchase may proceed.</li>
-     *   <li>Stale PENDING — marked EXPIRED.</li>
+     *   <li>PROCESSING — reconciled against the chain: paid → completed + entitled
+     *       (rejects as purchased); proven unpaid → closed, a new one is allowed;
+     *       anything else blocks the prepare, because a new order here is the
+     *       double-payment path.</li>
+     *   <li>FAILED — reconciled the same way, but while unsettled it does not
+     *       block by itself: it is returned so that the new transaction can be
+     *       required to exclude it ({@link #requireNoSecondPayment}). It is never
+     *       closed without a verdict (PCI-02).</li>
+     *   <li>EXPIRED but not for good (see {@link #isClosingNotFinal}) — treated as
+     *       FAILED, unless every node affirms now that it was not paid.</li>
+     *   <li>Stale PENDING — marked EXPIRED: it never reached submission.</li>
      * </ul>
      */
-    private Order processExistingOrders(List<Order> existingOrders) {
+    private ExistingOrders processExistingOrders(List<Order> existingOrders) {
         Order reusableOrder = null;
+        List<Order> unsettled = new ArrayList<>();
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
         for (Order existing : existingOrders) {
             switch (existing.getStatus()) {
@@ -794,7 +881,7 @@ public class PaymentService {
                     if (entitlementRepository.findOrderIdsWithEntitlements(List.of(existing.getId())).isEmpty()) {
                         logger.error("COMPLETED order without entitlement detected at prepare — self-healing: "
                                 + "orderId={}, userId={}", existing.getId(), existing.getUserId());
-                        createEntitlement(existing);
+                        ensureEntitlement(existing);
                     }
                     throw new IllegalStateException("Content already purchased");
                 }
@@ -806,41 +893,163 @@ public class PaymentService {
                                 OrderStatus.PENDING, OrderStatus.EXPIRED);
                     }
                 }
-                case PROCESSING -> {
-                    ReconcileOutcome outcome = reconcileOrder(existing);
-                    if (outcome == ReconcileOutcome.COMPLETED) {
-                        throw new IllegalStateException("Content already purchased");
+                case PROCESSING, FAILED, EXPIRED -> {
+                    if (existing.getStatus() != OrderStatus.EXPIRED || isExpiredNotFinal(existing)) {
+                        if (settle(existing, unsettled)) {
+                            throw new IllegalStateException("Content already purchased");
+                        }
                     }
-                    if (outcome == ReconcileOutcome.IN_FLIGHT || outcome == ReconcileOutcome.CLOSING_UNAVAILABLE) {
-                        // A submit may still be running (or the tx may still land
-                        // within its timebounds), or the payment is confirmed but
-                        // cannot be completed yet. Creating a new order now is the
-                        // double-payment path — block until it resolves.
-                        throw new IllegalStateException("PAYMENT_IN_PROGRESS");
-                    }
-                    // FINALIZED_NOT_ON_CHAIN — order expired, a new purchase may proceed.
                 }
-                case FAILED -> {
-                    ReconcileOutcome outcome = reconcileOrder(existing);
-                    if (outcome == ReconcileOutcome.COMPLETED) {
-                        throw new IllegalStateException("Content already purchased");
-                    }
-                    if (outcome == ReconcileOutcome.CLOSING_UNAVAILABLE) {
-                        // Paid on-chain, not completed yet: never recycle it into a new purchase.
-                        throw new IllegalStateException("PAYMENT_IN_PROGRESS");
-                    }
-                    if (outcome == ReconcileOutcome.IN_FLIGHT) {
-                        // Definitive Horizon rejection + not on-chain right now: allow an
-                        // honest retry instead of blocking the buyer for the whole window.
-                        orderRepository.tryTransitionStatus(existing.getTenantId(), existing.getId(),
-                                OrderStatus.FAILED, OrderStatus.EXPIRED);
-                    }
-                    // FINALIZED_NOT_ON_CHAIN — already expired by reconcileOrder.
-                }
-                default -> { /* EXPIRED / REFUNDED — nothing to do */ }
+                default -> { /* REFUNDED — nothing to do */ }
             }
         }
-        return reusableOrder;
+        return new ExistingOrders(reusableOrder, unsettled);
+    }
+
+    /**
+     * Gets an earlier submitted order to a verdict before the buyer pays again.
+     *
+     * @param unsettled receives the order if the new transaction must exclude its payment
+     * @return whether it turned out to be paid
+     */
+    private boolean settle(Order existing, List<Order> unsettled) {
+        switch (reconcileOrder(existing)) {
+            case COMPLETED -> {
+                return true;
+            }
+            case FINALIZED_NOT_ON_CHAIN -> { /* closed as unpaid — a new payment may proceed */ }
+            case CLOSED_NOT_UNANIMOUSLY -> unsettled.add(existing);
+            // Paid on-chain, not completed yet: never open a second payment.
+            case CLOSING_UNAVAILABLE -> throw new IllegalStateException(PAYMENT_IN_PROGRESS);
+            case IN_FLIGHT, UNREADABLE -> {
+                if (existing.getStatus() == OrderStatus.PROCESSING) {
+                    throw new IllegalStateException(PAYMENT_IN_PROGRESS);
+                }
+                unsettled.add(existing);
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Same protection for the {@link #REPEATABLE} payments. A completed one does
+     * not block another, but the buyer is not charged again for the same target
+     * while an earlier attempt is in doubt, nor before having what it paid for and
+     * knowing that it went through: the answer to their submission may have been
+     * lost, or have come after the web stopped waiting. They are told once, instead
+     * of charged, however many payments they did not know about. Whatever they had
+     * prepared and not submitted stops being payable.
+     */
+    private ExistingOrders settleEarlierAttempts(String tenantId, String userId, TargetType targetType,
+                                                 Predicate<Order> sameTarget) {
+        List<Order> unsettled = new ArrayList<>();
+        List<Order> unseen = new ArrayList<>();
+        LocalDateTime completedSince = LocalDateTime.now(ZoneOffset.UTC).minus(UNSEEN_COMPLETION_LOOKBACK);
+        for (Order earlier : orderRepository.findOpenAttemptsOfBuyer(tenantId, userId, targetType, completedSince)) {
+            if (!sameTarget.test(earlier)) {
+                continue;
+            }
+            if (earlier.getStatus() == OrderStatus.PENDING) {
+                if (orderRepository.tryTransitionStatus(tenantId, earlier.getId(),
+                        OrderStatus.PENDING, OrderStatus.EXPIRED).isEmpty()) {
+                    throw new IllegalStateException(PAYMENT_IN_PROGRESS); // it has just been submitted
+                }
+                continue;
+            }
+            if (earlier.getStatus() == OrderStatus.COMPLETED) {
+                if (earlier.getDeliveredAt() == null) {
+                    deliverBeforeChargingAgain(earlier);
+                }
+            } else {
+                // They are trying again: whatever still polls that order no longer speaks to them.
+                orderRepository.setBuyerInformed(tenantId, earlier.getId(), false);
+                if (!settle(earlier, unsettled)) {
+                    continue;
+                }
+            }
+            unseen.add(earlier);
+        }
+        if (!unseen.isEmpty()) {
+            unseen.forEach(paid -> orderRepository.setBuyerInformed(tenantId, paid.getId(), true));
+            throw new IllegalStateException(PREVIOUS_PAYMENT_COMPLETED);
+        }
+        return new ExistingOrders(null, unsettled);
+    }
+
+    private void deliverBeforeChargingAgain(Order paid) {
+        try {
+            ensureEntitlement(paid);
+        } catch (RuntimeException e) {
+            logger.error("Paid order could not be delivered, nothing else is charged for the same: orderId={}",
+                    paid.getId(), e);
+            throw new IllegalStateException(PAYMENT_IN_PROGRESS);
+        }
+    }
+
+    /** An order that reached submission and was closed, but not for good. */
+    private static boolean isExpiredNotFinal(Order order) {
+        return order.getStatus() == OrderStatus.EXPIRED && isClosingNotFinal(
+                order.getSignedXdr(), order.getChainVerdictAt(), order.getNextReconcileAt());
+    }
+
+    /**
+     * Whether a closed order may still turn out to be paid: it reached submission
+     * and either no verdict of the chain was recorded (earlier versions) or the
+     * proof of absence is still to be checked again.
+     */
+    public static boolean isClosingNotFinal(String signedXdr, LocalDateTime chainVerdictAt,
+                                            LocalDateTime nextReconcileAt) {
+        return signedXdr != null && (chainVerdictAt == null || nextReconcileAt != null);
+    }
+
+    /**
+     * When to look again at an order just closed as unpaid. A transaction that
+     * failed is in the ledger, and that is final. An absence is what several
+     * nodes said at one moment: if they were wrong (replicas behind, a hole in
+     * their history), time puts them right, and the buyer paid. Until the last
+     * of the {@link #ABSENCE_CHECKS} it is also checked whenever the buyer
+     * comes back to pay.
+     *
+     * @param provenAt when the absence was first proven
+     * @return the next check, or null if the closing is final
+     */
+    public static LocalDateTime nextAbsenceCheck(ChainVerdict verdict, LocalDateTime provenAt, LocalDateTime now) {
+        return verdict == ChainVerdict.FAILED_ON_CHAIN ? null : ABSENCE_CHECKS.stream()
+                .map(provenAt::plus).filter(now::isBefore).findFirst().orElse(null);
+    }
+
+    /** What closing an order as unpaid leaves for the next payment to respect. */
+    public static ReconcileOutcome closingOutcome(ChainVerdict verdict, LocalDateTime nextCheck) {
+        return verdict == ChainVerdict.NEVER_LANDED_NOT_UNANIMOUS && nextCheck != null
+                ? ReconcileOutcome.CLOSED_NOT_UNANIMOUSLY : ReconcileOutcome.FINALIZED_NOT_ON_CHAIN;
+    }
+
+    /**
+     * Whether an order closed as unpaid, but not for good, was closed after another
+     * one was prepared. If it was closed before, preparing the other one already took
+     * it into account ({@link #settle}).
+     */
+    public static boolean closedUnnoticed(LocalDateTime chainVerdictAt, LocalDateTime otherPreparedAt) {
+        return chainVerdictAt == null || chainVerdictAt.isAfter(otherPreparedAt);
+    }
+
+    /**
+     * Refuses a transaction that could be applied <b>in addition to</b> an
+     * earlier one that is not settled, or that is closed on the word of some nodes
+     * and not of all. It is let through only when the protocol itself makes them
+     * exclude each other (same account, same sequence number): then a purchase the
+     * network refused can be retried at once, and whichever of the two is applied,
+     * the buyer pays once, whatever the nodes said. Otherwise the buyer waits for
+     * the earlier one to settle.
+     */
+    private void requireNoSecondPayment(ExistingOrders existing, String unsignedXdr) {
+        for (Order unsettled : existing.unsettled()) {
+            if (!stellarTxService.areMutuallyExclusive(unsettled.getUnsignedXdr(), unsignedXdr)) {
+                logger.warn("New purchase refused while an earlier payment is unsettled: orderId={}, status={}, txHash={}",
+                        unsettled.getId(), unsettled.getStatus(), unsettled.getStellarTxHash());
+                throw new IllegalStateException(PAYMENT_IN_PROGRESS);
+            }
+        }
     }
 
     /**
@@ -861,7 +1070,9 @@ public class PaymentService {
      *   <li>Strict verification of the client-supplied signed XDR against the
      *       persisted order: tx hash equality plus field-by-field contrast of
      *       source account, memo, native asset, destinations and amounts.</li>
-     *   <li>Anti-replay: rejects any tx hash already consumed by another COMPLETED order.</li>
+     *   <li>Anti-replay: rejects any tx hash already consumed by another COMPLETED order.
+     *       And the last check before charging: what is bought is still on sale
+     *       and no other order is paying for it ({@link #requireDeliverableOnce}).</li>
      *   <li>Submission to Horizon with classified outcome; ambiguous outcomes
      *       (timeouts) are resolved by querying the official Horizon
      *       GET /transactions/{hash} endpoint — never assumed.</li>
@@ -876,8 +1087,9 @@ public class PaymentService {
 
     /**
      * Fast phase of the submit pipeline (steps 1–3): atomic PROCESSING lock,
-     * strict signed-XDR verification and anti-replay. No network I/O against
-     * Horizon — completes in milliseconds, never blocks the caller.
+     * strict signed-XDR verification, anti-replay and the last check before
+     * charging. No network I/O against Horizon — completes in milliseconds,
+     * never blocks the caller.
      */
     public LockedSubmission lockAndVerify(String tenantId, String userId, SubmitPaymentRequest request) {
         String orderId = request.orderId();
@@ -914,15 +1126,105 @@ public class PaymentService {
             throw new IllegalStateException("Transaction hash already used by a completed order");
         }
 
+        try {
+            requireDeliverableOnce(order);
+        } catch (RuntimeException e) {
+            failOrder(tenantId, orderId);
+            logger.warn("Payment refused before charging the buyer: orderId={}, targetType={}, reason={}",
+                    orderId, order.getTargetType(), e.toString());
+            throw e;
+        }
         return new LockedSubmission(order, transaction);
+    }
+
+    /**
+     * The last check before the transaction reaches the network. Up to here a
+     * refusal costs the buyer nothing; from here on nothing can take the payment
+     * back. So whatever was true when the order was prepared, minutes ago, has to
+     * be true now: what is being bought can be delivered, and no other order is
+     * charging the buyer for it.
+     *
+     * <p>Runs with the order already locked: of two orders submitted at the same
+     * time, each is locked before looking at the other, so at least one sees it.
+     */
+    private void requireDeliverableOnce(Order order) {
+        String tenantId = order.getTenantId();
+        String userId = order.getUserId();
+        TargetType targetType = order.getTargetType() != null ? order.getTargetType() : TargetType.ENTRY;
+        List<Order> sameTarget = switch (targetType) {
+            case ENTRY -> {
+                requireOnSale(entryRepository.findByTenantIdAndId(tenantId, order.getEntryId())
+                        .orElseThrow(() -> new IllegalArgumentException("Entry not found")));
+                yield orderRepository.findAllByTenantIdAndUserIdAndTargetTypeAndEntryId(
+                        tenantId, userId, targetType, order.getEntryId());
+            }
+            case COLLECTION -> {
+                requireOnSale(collectionRepository.findByTenantIdAndId(tenantId, order.getCollectionId())
+                        .orElseThrow(() -> new IllegalArgumentException("Collection not found")));
+                yield orderRepository.findAllByTenantIdAndUserIdAndTargetTypeAndCollectionId(
+                        tenantId, userId, targetType, order.getCollectionId());
+            }
+            case PUBLISH_FAST_PASS -> {
+                // Of the completed ones, only those not delivered yet: the check that follows tells
+                // about the rest. In this order, one delivered in between is seen by at least one.
+                List<Order> open = orderRepository.findOpenAttemptsOfBuyer(
+                                tenantId, userId, targetType, LocalDateTime.now(ZoneOffset.UTC))
+                        .stream().filter(o -> isForSamePublication(o, order)).toList();
+                publishingQueueService.requireFastPassTarget(tenantId, userId,
+                        PublishingEntityType.valueOf(order.getPublishEntityType()),
+                        order.getPublishEntityId(), order.getPublishSpaceId());
+                yield open;
+            }
+            case PUBLISH_FEE -> {
+                publishingQueueService.requireBoostableItem(tenantId, userId, order.getPublishQueueItemId());
+                yield List.of(); // fees add up: each one is delivered
+            }
+            case TIP -> List.of(); // reaches the creator with the payment itself
+        };
+        LocalDateTime preparedAt = order.getExpiresAt().minusSeconds(stellarConfig.getTxTimeoutSeconds());
+        for (Order other : sameTarget) {
+            if (other.getId().equals(order.getId())) {
+                continue;
+            }
+            if (other.getStatus() == OrderStatus.COMPLETED) {
+                throw new IllegalStateException("Content already purchased");
+            }
+            boolean mayStillCharge = other.getStatus() == OrderStatus.PROCESSING
+                    || other.getStatus() == OrderStatus.FAILED
+                    || isExpiredNotFinal(other) && closedUnnoticed(other.getChainVerdictAt(), preparedAt);
+            if (mayStillCharge && !stellarTxService.areMutuallyExclusive(other.getUnsignedXdr(), order.getUnsignedXdr())) {
+                throw new IllegalStateException(PAYMENT_IN_PROGRESS);
+            }
+        }
+    }
+
+    private static void requireOnSale(Entry entry) {
+        if (entry.getStatus() != EntryStatus.PUBLISHED || entry.isBlocked()) {
+            throw new IllegalArgumentException("Entry is not published");
+        }
+    }
+
+    private static void requireOnSale(Collection collection) {
+        if (collection.getStatus() != CollectionStatus.PUBLISHED || collection.isBlocked()) {
+            throw new IllegalArgumentException("Collection is not published");
+        }
+    }
+
+    private static boolean isForSamePublication(Order a, Order b) {
+        return Objects.equals(a.getPublishSpaceId(), b.getPublishSpaceId())
+                && Objects.equals(a.getPublishEntityId(), b.getPublishEntityId())
+                && Objects.equals(a.getPublishEntityType(), b.getPublishEntityType());
     }
 
     /**
      * Blocking phase of the submit pipeline (steps 4–8): Horizon submission,
      * mandatory on-chain confirmation (may poll up to ~20 s), CAS completion
      * and idempotent entitlement creation. In async mode this runs on a
-     * background executor; any failure leaves the order FAILED for the
-     * reconciliation watchdog to issue the final verdict against the chain.
+     * background executor.
+     *
+     * <p>FAILED is reserved for a tx the network refused. A payment that could
+     * not be confirmed is not a failed one: the order stays PROCESSING, is
+     * released to the reconciliation watchdog and the response says so.
      */
     public SubmitPaymentResponse finalizeSubmission(LockedSubmission locked) {
         Order order = locked.order();
@@ -943,12 +1245,18 @@ public class PaymentService {
         // Even when Horizon's submit response claimed success, we re-verify the
         // exact tx hash on-chain (existence, successful=true, ledger inclusion,
         // source account) before releasing anything.
-        boolean confirmed = confirmOnChainWithRetry(expectedTxHash, order,
+        ChainVerdict verdict = confirmOnChainWithRetry(expectedTxHash, order,
                 outcome == StellarTransactionService.SubmissionOutcome.UNKNOWN);
-        if (!confirmed) {
+        if (verdict.isUnpaidForGood()) {
             failOrder(tenantId, orderId);
-            logger.error("Payment not confirmed on-chain: orderId={}, txHash={}", orderId, expectedTxHash);
-            throw new RuntimeException("Payment failed: transaction could not be confirmed on the Stellar network");
+            throw new RuntimeException("Payment failed: transaction rejected by the Stellar network");
+        }
+        if (verdict != ChainVerdict.CONFIRMED) {
+            orderRepository.scheduleReconciliation(tenantId, orderId, LocalDateTime.now(ZoneOffset.UTC));
+            logger.warn("Payment not confirmed yet, left to reconciliation: orderId={}, txHash={}, verdict={}",
+                    orderId, expectedTxHash, verdict);
+            return new SubmitPaymentResponse(orderId, expectedTxHash, OrderStatus.PROCESSING.name(),
+                    order.getEntryId(), order.getCollectionId());
         }
 
         // 6. Atomic CAS PROCESSING → COMPLETED. If another thread already moved
@@ -990,7 +1298,7 @@ public class PaymentService {
         // failure here must NOT surface as a payment error. The reconciliation
         // watchdog detects COMPLETED orders without entitlement and repairs them.
         try {
-            createEntitlement(completed);
+            ensureEntitlement(completed);
         } catch (Exception e) {
             logger.error("ENTITLEMENT_CREATION_FAILED — payment confirmed on-chain, entitlement will be "
                             + "repaired by the payment reconciliation watchdog: orderId={}, txHash={}",
@@ -1010,7 +1318,7 @@ public class PaymentService {
     }
 
     /**
-     * Read-only status of a buyer's own order — polled by the frontend while an
+     * Status of a buyer's own order — polled by the frontend while an
      * async submission is being confirmed on-chain. Ownership and tenant are
      * enforced; never leaks other users' orders.
      */
@@ -1018,6 +1326,10 @@ public class PaymentService {
         Order order = orderRepository.findByTenantIdAndId(tenantId, orderId)
                 .filter(o -> o.getUserId().equals(userId))
                 .orElseThrow(() -> new IllegalArgumentException("Order not found"));
+        if (order.getStatus() == OrderStatus.COMPLETED && order.getBuyerInformed() == null
+                && REPEATABLE.contains(order.getTargetType())) {
+            orderRepository.buyerSawOutcome(tenantId, orderId);
+        }
         return new SubmitPaymentResponse(
                 order.getId(),
                 order.getStellarTxHash(),
@@ -1029,25 +1341,27 @@ public class PaymentService {
 
     /**
      * Confirms the tx on-chain via Horizon. When the submission outcome was
-     * ambiguous (timeout), polls a few times to let the ledger close before
-     * giving a final verdict. Never returns true without positive confirmation.
+     * ambiguous (timeout), polls a few times to let the ledger close. Stops at
+     * the first final verdict; running out of attempts is not one.
      */
-    private boolean confirmOnChainWithRetry(String txHash, Order order, boolean ambiguousOutcome) {
+    private ChainVerdict confirmOnChainWithRetry(String txHash, Order order, boolean ambiguousOutcome) {
         int attempts = ambiguousOutcome ? ONCHAIN_VERIFY_MAX_ATTEMPTS : ONCHAIN_VERIFY_CONFIRMED_ATTEMPTS;
+        ChainVerdict verdict = ChainVerdict.UNREADABLE;
         for (int i = 0; i < attempts; i++) {
             if (i > 0) {
                 try {
                     Thread.sleep(ONCHAIN_VERIFY_DELAY_MS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    return false;
+                    return verdict;
                 }
             }
-            if (stellarTxService.verifyTransactionOnChain(txHash, order)) {
-                return true;
+            verdict = stellarTxService.verifyTransactionOnChain(txHash, order);
+            if (verdict == ChainVerdict.CONFIRMED || verdict.isUnpaidForGood()) {
+                return verdict;
             }
         }
-        return false;
+        return verdict;
     }
 
     /**
@@ -1079,38 +1393,49 @@ public class PaymentService {
                         () -> logger.warn("Could not mark order FAILED (state already changed): orderId={}", orderId));
     }
 
-    /** Result of reconciling a PROCESSING/FAILED order against the chain. */
+    /** Result of reconciling a submitted order against the chain. */
     public enum ReconcileOutcome {
         /** The tx is confirmed on-chain — order completed and entitlement ensured. */
         COMPLETED,
-        /** Not on-chain (yet) and the tx window is still open — no verdict possible. */
+        /** Not visible on-chain, but its absence is not proven — no verdict, order untouched. */
         IN_FLIGHT,
-        /** Window closed without the tx ever landing — order finalized as EXPIRED. */
+        /** Horizon could not be read — no verdict, order untouched. */
+        UNREADABLE,
+        /** Established that this order was not and cannot be paid — closed as EXPIRED. */
         FINALIZED_NOT_ON_CHAIN,
+        /** Same, but not every node affirmed it: a new payment has to exclude this one while the closing is not final. */
+        CLOSED_NOT_UNANIMOUSLY,
         /**
          * Confirmed on-chain, but orders cannot be completed right now (the
          * uniqueness guarantee is not in place). The order is untouched and
          * must not be recycled: the next cycle retries.
          */
-        CLOSING_UNAVAILABLE
+        CLOSING_UNAVAILABLE;
+
+        /** The order was closed as unpaid: when to look at it again, if at all, is already set. */
+        public boolean isClosedAsUnpaid() {
+            return this == FINALIZED_NOT_ON_CHAIN || this == CLOSED_NOT_UNANIMOUSLY;
+        }
     }
 
     /**
-     * Reconciles an order stuck in PROCESSING (crash between Horizon submission
-     * and completion) or marked FAILED prematurely (tx landed after the polling
-     * window) against the chain — Horizon is the only source of truth.
+     * Reconciles against the chain an order that reached submission and has no
+     * settled payment: PROCESSING (crash or unconfirmed), FAILED (refused, or a
+     * tx that landed anyway) or EXPIRED but not for good (see
+     * {@link #isClosingNotFinal}). Horizon is the only source of truth.
      *
-     * <p>Invariant restored: a payment confirmed on-chain ALWAYS ends as a
-     * COMPLETED order with an ACTIVE entitlement; a tx that can no longer land
-     * (timebounds + grace elapsed) finalizes the order as EXPIRED so the buyer
-     * can purchase again. All transitions are CAS — safe against concurrent
-     * submits and multiple watchdog instances.
+     * <p>Invariant: a payment confirmed on-chain ALWAYS ends as a COMPLETED
+     * order with an ACTIVE entitlement, and an order is closed as unpaid only
+     * when the ledger proves it. Without either, the order is left as it is
+     * for as long as it takes. All transitions are CAS — safe against
+     * concurrent submits and multiple watchdog instances.
      */
     public ReconcileOutcome reconcileOrder(Order order) {
         OrderStatus status = order.getStatus();
-        if (status != OrderStatus.PROCESSING && status != OrderStatus.FAILED) {
+        if (status != OrderStatus.PROCESSING && status != OrderStatus.FAILED
+                && !isExpiredNotFinal(order)) {
             throw new IllegalArgumentException(
-                    "Only PROCESSING/FAILED orders can be reconciled (orderId=" + order.getId()
+                    "Only submitted orders without a final verdict can be reconciled (orderId=" + order.getId()
                             + ", status=" + status + ")");
         }
         String tenantId = order.getTenantId();
@@ -1118,12 +1443,13 @@ public class PaymentService {
         String txHash = order.getStellarTxHash();
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
 
-        if (txHash != null && stellarTxService.verifyTransactionOnChain(txHash, order)) {
+        ChainVerdict verdict = stellarTxService.verifyTransactionOnChain(txHash, order);
+        if (verdict == ChainVerdict.CONFIRMED) {
             // Anti-replay (defense in depth): a tx hash can unlock content at most once.
             if (orderRepository.existsCompletedByStellarTxHashExcludingOrder(txHash, orderId)) {
                 logger.error("Reconciliation: txHash={} already consumed by another COMPLETED order — "
                         + "expiring orderId={}", txHash, orderId);
-                orderRepository.tryTransitionStatus(tenantId, orderId, status, OrderStatus.EXPIRED);
+                orderRepository.tryCloseUnpaid(tenantId, orderId, status, now, null);
                 return ReconcileOutcome.FINALIZED_NOT_ON_CHAIN;
             }
             final Optional<Order> completed;
@@ -1133,7 +1459,7 @@ public class PaymentService {
                 // Lost the race the check above cannot see: the database refused.
                 logger.error("{} — reconciliation: txHash={} already backs another COMPLETED order — "
                         + "expiring orderId={}", TX_HASH_CONSUMED_MARKER, txHash, orderId);
-                orderRepository.tryTransitionStatus(tenantId, orderId, status, OrderStatus.EXPIRED);
+                orderRepository.tryCloseUnpaid(tenantId, orderId, status, now, null);
                 return ReconcileOutcome.FINALIZED_NOT_ON_CHAIN;
             } catch (OrderClosingUnavailableException e) {
                 logger.error("{} — reconciliation: payment confirmed on-chain but not completed, "
@@ -1144,8 +1470,13 @@ public class PaymentService {
             if (completed.isPresent()) {
                 logger.warn("Reconciliation: recovered confirmed on-chain payment — orderId={}, txHash={}, "
                         + "previousStatus={}", orderId, txHash, status);
+                if (order.getChainVerdictAt() != null) {
+                    logger.error("{} orderId={} txHash={} closedAt={}: the Horizon nodes had given a false proof of "
+                            + "absence", FOUND_AFTER_CLOSING_MARKER, orderId, txHash, order.getChainVerdictAt());
+                }
                 orderRepository.expirePendingOrdersForUserExcept(tenantId, order.getUserId(), orderId);
                 ensureEntitlement(completed.get());
+                reportDuplicatePayment(completed.get());
                 return ReconcileOutcome.COMPLETED;
             }
             // CAS lost: another thread moved the order. If it is COMPLETED now,
@@ -1158,26 +1489,70 @@ public class PaymentService {
             return ReconcileOutcome.IN_FLIGHT;
         }
 
-        boolean windowClosed = order.getExpiresAt() == null
-                || !order.getExpiresAt().plusSeconds(RECONCILE_GRACE_SECONDS).isAfter(now);
-        if (!windowClosed) {
-            // The tx could still make it into a ledger (timebounds open) or a
-            // submit thread may still be running — no final verdict yet.
-            return ReconcileOutcome.IN_FLIGHT;
+        if (!verdict.isUnpaidForGood()) {
+            return verdict == ChainVerdict.UNREADABLE ? ReconcileOutcome.UNREADABLE : ReconcileOutcome.IN_FLIGHT;
         }
-        // Timebounds + grace elapsed: the tx can never land. Final verdict.
-        orderRepository.tryTransitionStatus(tenantId, orderId, status, OrderStatus.EXPIRED)
-                .ifPresent(o -> logger.info("Reconciliation: order finalized as EXPIRED (tx never landed): "
-                        + "orderId={}, txHash={}", orderId, txHash));
-        return ReconcileOutcome.FINALIZED_NOT_ON_CHAIN;
+        LocalDateTime provenAt = order.getChainVerdictAt() != null ? order.getChainVerdictAt() : now;
+        LocalDateTime nextCheck = nextAbsenceCheck(verdict, provenAt, now);
+        ReconcileOutcome closed = closingOutcome(verdict, nextCheck);
+        if (orderRepository.tryCloseUnpaid(tenantId, orderId, status, provenAt, nextCheck).isEmpty()) {
+            return afterLosingTheClosing(orderRepository.findByTenantIdAndId(tenantId, orderId)
+                    .map(Order::getStatus).orElse(null), closed);
+        }
+        logger.info("Reconciliation: order closed as unpaid: orderId={}, txHash={}, verdict={}, previousStatus={}",
+                orderId, txHash, verdict, status);
+        return closed;
     }
 
     /**
-     * Idempotently guarantees the entitlement backing a COMPLETED order exists.
-     * Used by the reconciliation watchdog and the prepare self-healing path.
+     * Another thread moved the order before it could be closed as unpaid, and
+     * what that thread knew prevails: it may have confirmed the payment.
+     *
+     * @param closed what this thread would have answered, if the other one closed it too
      */
-    public void ensureEntitlement(Order order) {
-        createEntitlement(order);
+    public static ReconcileOutcome afterLosingTheClosing(OrderStatus current, ReconcileOutcome closed) {
+        return current == OrderStatus.COMPLETED ? ReconcileOutcome.COMPLETED
+                : current == OrderStatus.EXPIRED ? closed
+                : ReconcileOutcome.IN_FLIGHT;
+    }
+
+    /**
+     * Supervision, not a remedy: two completed payments for the same content mean
+     * that every protection against charging twice failed, and that has to be
+     * looked into. Nothing in the platform relies on returning money by hand.
+     */
+    private void reportDuplicatePayment(Order recovered) {
+        List<Order> sameTarget;
+        if (recovered.getTargetType() == TargetType.COLLECTION) {
+            sameTarget = orderRepository.findAllByTenantIdAndUserIdAndTargetTypeAndCollectionId(
+                    recovered.getTenantId(), recovered.getUserId(), TargetType.COLLECTION, recovered.getCollectionId());
+        } else if (recovered.getTargetType() == TargetType.ENTRY) {
+            sameTarget = orderRepository.findAllByTenantIdAndUserIdAndTargetTypeAndEntryId(
+                    recovered.getTenantId(), recovered.getUserId(), TargetType.ENTRY, recovered.getEntryId());
+        } else {
+            return; // may be repeated at will: a second one is no evidence of a duplicate
+        }
+        for (Order other : sameTarget) {
+            if (other.getStatus() == OrderStatus.COMPLETED && !other.getId().equals(recovered.getId())) {
+                logger.error("{} orderId={} otherOrderId={} userId={} txHash={} otherTxHash={}",
+                        DUPLICATE_PAYMENT_MARKER, recovered.getId(), other.getId(), recovered.getUserId(),
+                        recovered.getStellarTxHash(), other.getStellarTxHash());
+            }
+        }
+    }
+
+    /**
+     * Idempotently guarantees that the buyer has what a COMPLETED order paid for,
+     * and only then marks it as delivered: until it is, the reconciliation watchdog
+     * calls this again, for as long as it takes (EL-PAY-003).
+     *
+     * @return whether what was bought was missing and has been delivered now; false if
+     *         the buyer already had it (for example through another payment of theirs)
+     */
+    public boolean ensureEntitlement(Order order) {
+        boolean wasMissing = createEntitlement(order);
+        orderRepository.markDelivered(order.getTenantId(), order.getId(), LocalDateTime.now(ZoneOffset.UTC));
+        return wasMissing;
     }
 
     /**
@@ -1188,7 +1563,7 @@ public class PaymentService {
      * order, and a repeated call for an already {@code ACTIVE} right is a no-op
      * that preserves {@code grantedAt} (R-30). Idempotent by construction.
      */
-    private void createEntitlement(Order order) {
+    private boolean createEntitlement(Order order) {
         if (order.getStatus() != OrderStatus.COMPLETED || order.getStellarTxHash() == null) {
             throw new IllegalStateException(
                     "Refusing to create entitlement: order is not a confirmed COMPLETED payment (orderId="
@@ -1199,16 +1574,14 @@ public class PaymentService {
         // already settled on-chain (creator paid directly); there is nothing else
         // to do. Returning here keeps the reconciliation/watchdog paths no-ops too.
         if (order.getTargetType() == TargetType.TIP) {
-            return;
+            return false;
         }
 
         // Publishing orders grant no entitlement either — their effect is applied
-        // to the publishing queue instead. Both effects are idempotent, so the
-        // reconciliation/watchdog paths safely re-invoke them.
+        // to the publishing queue instead. Both effects are idempotent.
         if (order.getTargetType() == TargetType.PUBLISH_FEE
                 || order.getTargetType() == TargetType.PUBLISH_FAST_PASS) {
-            publishingQueueService.applyPaymentEffect(order);
-            return;
+            return publishingQueueService.applyPaymentEffect(order);
         }
 
         Entitlement entitlement = new Entitlement();
@@ -1233,6 +1606,7 @@ public class PaymentService {
             case UNCHANGED -> logger.debug("Entitlement already ACTIVE (idempotent): userId={}, orderId={}",
                     order.getUserId(), order.getId());
         }
+        return outcome != EntitlementRepository.UpsertOutcome.UNCHANGED;
     }
 
     /**

@@ -1,5 +1,6 @@
 package org.earnlumens.mediastore.domain.publishing.repository;
 
+import org.earnlumens.mediastore.domain.publishing.model.PublishingBlock;
 import org.earnlumens.mediastore.domain.publishing.model.PublishingEntityType;
 import org.earnlumens.mediastore.domain.publishing.model.PublishingQueueItem;
 import org.earnlumens.mediastore.domain.publishing.model.PublishingQueueItemStatus;
@@ -40,10 +41,10 @@ public interface PublishingQueueItemRepository {
                                                        List<PublishingQueueItemStatus> statuses);
 
     /** Number of active items in the space assigned to blocks BEFORE the given sequence. */
-    long countActiveBySpaceBeforeSequence(String tenantId, String spaceId, long sequence);
+    long countActiveBySpaceBeforeSequence(String tenantId, String spaceId, long sequence, LocalDateTime now);
 
     /** Number of active items in the whole space queue. */
-    long countActiveBySpace(String tenantId, String spaceId);
+    long countActiveBySpace(String tenantId, String spaceId, LocalDateTime now);
 
     /**
      * Atomic CAS: QUEUED → CANCELLED, only when the item belongs to
@@ -55,11 +56,25 @@ public interface PublishingQueueItemRepository {
     /** Atomic CAS: QUEUED → LOCKED with the frozen 1-based position. */
     Optional<PublishingQueueItem> tryLock(String tenantId, String itemId, int position);
 
-    /** Atomic CAS: LOCKED → PUBLISHED. */
+    /**
+     * Atomic CAS: gives a QUEUED item, still in {@code fromBlockId}, the FastPass
+     * place reserved for it in {@code to}. It keeps its fees, and records the order
+     * that paid for the FastPass.
+     */
+    Optional<PublishingQueueItem> tryMoveWithFastPass(String tenantId, String itemId, String fromBlockId,
+                                                      PublishingBlock to, String orderId);
+
+    /** Leaves an active item to be released again from {@code until} on, whatever its block. */
+    void postpone(String tenantId, String itemId, LocalDateTime until);
+
+    /** Active items due by {@code now}, across all tenants. */
+    List<PublishingQueueItem> findUnreleased(LocalDateTime now, int limit);
+
+    /** Atomic CAS: QUEUED or LOCKED → PUBLISHED. */
     Optional<PublishingQueueItem> tryMarkPublished(String tenantId, String itemId,
                                                    LocalDateTime publishedAt);
 
-    /** Atomic CAS: LOCKED → CANCELLED (entity was no longer publishable at release time). */
+    /** Atomic CAS: QUEUED or LOCKED → CANCELLED (entity was no longer publishable at release time). */
     Optional<PublishingQueueItem> tryMarkDiscarded(String tenantId, String itemId,
                                                    LocalDateTime now);
 

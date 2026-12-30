@@ -18,6 +18,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 /**
  * Drives the publishing-block lifecycle across all tenants and spaces.
@@ -27,7 +28,7 @@ import java.util.Optional;
  * who reached the value first, then arrival) is frozen into
  * {@code lockedPosition} and items become unmodifiable.
  *
- * <p><b>Publish phase</b>: at {@code publishAt} every LOCKED item is released
+ * <p><b>Publish phase</b>: at {@code publishAt} every item of the block is released
  * into the space via its {@link SpacePublicationPort}, stamped with a
  * per-space publication timestamp that encodes the block order (position 1
  * gets the newest timestamp so it tops the newest-first feed). Finally the
@@ -40,6 +41,9 @@ public class PublishingBlockScheduler {
     private static final Logger logger = LoggerFactory.getLogger(PublishingBlockScheduler.class);
 
     private static final int BATCH_LIMIT = 50;
+
+    /** How often to look again at an item whose entity moderation is holding. */
+    private static final Duration HELD_ITEM_PAUSE = Duration.ofMinutes(10);
 
     private final PublishingBlockRepository blockRepository;
     private final PublishingQueueItemRepository itemRepository;
@@ -62,6 +66,11 @@ public class PublishingBlockScheduler {
         if (!lockService.tryAcquire("publishing-block-scheduler", Duration.ofSeconds(4))) {
             return; // another instance is running this cycle
         }
+        runCycle();
+    }
+
+    /** The cycle itself. Safe to run at the same time in several instances: every step is a CAS or idempotent. */
+    public void runCycle() {
         TenantContext.runWithoutTenant(() -> {
             try {
                 LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
@@ -97,49 +106,71 @@ public class PublishingBlockScheduler {
     }
 
     private void publishDueBlocks(LocalDateTime now) {
-        for (PublishingBlock block : blockRepository.findBlocksToPublish(now, BATCH_LIMIT)) {
-            List<PublishingQueueItem> locked = itemRepository.findByBlockIdAndStatus(
-                    block.getTenantId(), block.getId(), PublishingQueueItemStatus.LOCKED);
-            int total = locked.size();
-            boolean allDone = true;
-            for (PublishingQueueItem item : locked) {
-                try {
-                    releaseItem(block, item, total);
-                } catch (Exception e) {
-                    // Keep the block LOCKED so the next cycle retries this item.
-                    allDone = false;
-                    logger.error("[PublishingBlock] Failed to release item {} of block {}: {}",
-                            item.getId(), block.getId(), e.getMessage(), e);
-                }
+        blockRepository.findBlocksToPublish(now, BATCH_LIMIT).forEach(this::publish);
+        // An item may outlive its block: whoever was adding it was stopped between
+        // reserving the place and taking it, or moderation was holding its entity.
+        itemRepository.findUnreleased(now, BATCH_LIMIT).stream()
+                .collect(Collectors.toMap(PublishingQueueItem::getBlockId, PublishingQueueItem::getTenantId, (a, b) -> a))
+                .entrySet().stream()
+                .map(block -> blockRepository.findByTenantIdAndId(block.getValue(), block.getKey()))
+                .flatMap(Optional::stream)
+                .filter(block -> block.getStatus() == PublishingBlockStatus.PUBLISHED)
+                .forEach(this::publish);
+    }
+
+    private void publish(PublishingBlock block) {
+        // The QUEUED ones too: added, or left without freezing, while the block was being locked.
+        List<PublishingQueueItem> waiting = itemRepository.findByBlockIdAndStatusIn(block.getTenantId(), block.getId(),
+                        List.of(PublishingQueueItemStatus.QUEUED, PublishingQueueItemStatus.LOCKED))
+                // Ranked again: a fee paid before the lock may have been confirmed after it.
+                .stream().sorted(PublishingQueueService.BLOCK_ORDER).toList();
+        // One that comes after its block was published goes on top, instead of where it would be by now.
+        LocalDateTime publishAt = block.getStatus() == PublishingBlockStatus.PUBLISHED
+                ? LocalDateTime.now(ZoneOffset.UTC) : block.getPublishAt();
+        int total = waiting.size();
+        int position = 1;
+        boolean allDone = true;
+        for (PublishingQueueItem item : waiting) {
+            try {
+                releaseItem(item, PublishingQueueService.positionTimestamp(publishAt, position++, total));
+            } catch (Exception e) {
+                // Keep the block LOCKED so the next cycle retries this item.
+                allDone = false;
+                logger.error("[PublishingBlock] Failed to release item {} of block {}: {}",
+                        item.getId(), block.getId(), e.getMessage(), e);
             }
-            if (allDone) {
-                blockRepository.tryTransitionStatus(block.getTenantId(), block.getId(),
-                        PublishingBlockStatus.LOCKED, PublishingBlockStatus.PUBLISHED);
-                logger.info("[PublishingBlock] Published block seq {} of space {} ({} item(s), tenant {})",
-                        block.getSequence(), block.getSpaceId(), total, block.getTenantId());
-            }
+        }
+        if (allDone) {
+            queueService.reorderPublished(block); // with the items released in an earlier cycle, if any
+            blockRepository.tryTransitionStatus(block.getTenantId(), block.getId(),
+                    PublishingBlockStatus.LOCKED, PublishingBlockStatus.PUBLISHED);
+            logger.info("[PublishingBlock] Published block seq {} of space {} ({} item(s), tenant {})",
+                    block.getSequence(), block.getSpaceId(), total, block.getTenantId());
         }
     }
 
     /**
-     * Releases one item into its space. The per-space timestamp encodes the
-     * frozen block order: position 1 gets {@code publishAt + (total-1) ms},
-     * the last position gets {@code publishAt}, so the newest-first space
-     * feed shows the block in exact position order.
+     * Releases one item into its space, with the per-space timestamp of its
+     * position in the block.
      */
-    private void releaseItem(PublishingBlock block, PublishingQueueItem item, int total) {
-        int position = item.getLockedPosition() == null ? total : item.getLockedPosition();
-        LocalDateTime spacePublishedAt = block.getPublishAt().plusNanos((total - (long) position) * 1_000_000L);
-        boolean published = queueService.portFor(item.getEntityType())
-                .publishToSpace(block.getTenantId(), item.getEntityId(), item.getSpaceId(), spacePublishedAt);
+    private void releaseItem(PublishingQueueItem item, LocalDateTime spacePublishedAt) {
+        String tenantId = item.getTenantId();
+        SpacePublicationPort port = queueService.portFor(item.getEntityType());
+        boolean published = port.publishToSpace(tenantId, item.getEntityId(), item.getSpaceId(), spacePublishedAt);
         LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
         if (published) {
-            itemRepository.tryMarkPublished(block.getTenantId(), item.getId(), now);
+            itemRepository.tryMarkPublished(tenantId, item.getId(), now);
+        } else if (!port.isWithdrawn(tenantId, item.getEntityId())) {
+            // Held by moderation, not by its owner, who may have paid for this
+            // place: it keeps it, and the block goes on without it.
+            itemRepository.postpone(tenantId, item.getId(), now.plus(HELD_ITEM_PAUSE));
+            logger.info("[PublishingBlock] Item {} waits for entity {} to be publishable again",
+                    item.getId(), item.getEntityId());
         } else {
-            // Entity no longer publishable (deleted/archived meanwhile) —
+            // Withdrawn by its owner (deleted/archived meanwhile) —
             // discard the item; the slot is spent (payments are irreversible).
-            itemRepository.tryMarkDiscarded(block.getTenantId(), item.getId(), now);
-            logger.info("[PublishingBlock] Discarded item {} (entity {} no longer publishable)",
+            itemRepository.tryMarkDiscarded(tenantId, item.getId(), now);
+            logger.info("[PublishingBlock] Discarded item {} (entity {} withdrawn)",
                     item.getId(), item.getEntityId());
         }
     }

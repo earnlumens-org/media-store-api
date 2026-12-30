@@ -1,17 +1,23 @@
 package org.earnlumens.mediastore.application.payment;
 
+import org.earnlumens.mediastore.application.payment.StellarTransactionService.ChainVerdict;
 import org.earnlumens.mediastore.domain.media.dto.request.SubmitPaymentRequest;
 import org.earnlumens.mediastore.domain.media.dto.response.SubmitPaymentResponse;
 import org.earnlumens.mediastore.domain.media.model.Entitlement;
+import org.earnlumens.mediastore.domain.media.model.Entry;
+import org.earnlumens.mediastore.domain.media.model.EntryStatus;
 import org.earnlumens.mediastore.domain.media.model.Order;
 import org.earnlumens.mediastore.domain.media.model.OrderStatus;
 import org.earnlumens.mediastore.domain.media.model.TargetType;
 import org.earnlumens.mediastore.domain.media.repository.EntitlementRepository;
+import org.earnlumens.mediastore.domain.media.repository.EntryRepository;
 import org.earnlumens.mediastore.domain.media.repository.OrderRepository;
 import org.earnlumens.mediastore.infrastructure.config.StellarConfig;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import org.stellar.sdk.Account;
 import org.stellar.sdk.Asset;
@@ -59,8 +65,12 @@ class PaymentServiceSubmitTest {
         when(entitlementRepository.upsertPurchase(any(Entitlement.class)))
                 .thenReturn(EntitlementRepository.UpsertOutcome.CREATED);
         stellarTxService = mock(StellarTransactionService.class);
+        Entry entry = new Entry();
+        entry.setStatus(EntryStatus.PUBLISHED);
+        EntryRepository entryRepository = mock(EntryRepository.class);
+        when(entryRepository.findByTenantIdAndId(TENANT, "entry1")).thenReturn(Optional.of(entry));
         service = new PaymentService(
-                null, null, orderRepository, entitlementRepository,
+                entryRepository, null, orderRepository, entitlementRepository,
                 stellarTxService, new StellarConfig(), null, null, null, null, null, null);
         parsedTx = buildDummyTransaction();
     }
@@ -117,7 +127,7 @@ class PaymentServiceSubmitTest {
         when(stellarTxService.submitTransaction(parsedTx))
                 .thenReturn(StellarTransactionService.SubmissionOutcome.SUBMITTED);
         when(stellarTxService.verifyTransactionOnChain(eq(TX_HASH), any(Order.class)))
-                .thenReturn(true);
+                .thenReturn(ChainVerdict.CONFIRMED);
         when(orderRepository.tryComplete(eq(TENANT), eq(ORDER_ID), eq(TX_HASH), any()))
                 .thenReturn(Optional.of(order(OrderStatus.COMPLETED)));
         when(orderRepository.expirePendingOrdersForUserExcept(TENANT, USER, ORDER_ID))
@@ -254,21 +264,37 @@ class PaymentServiceSubmitTest {
         verifyNoInteractions(entitlementRepository);
     }
 
-    @Test
-    void submit_neverConfirmedOnChain_failsOrder() {
+    /** PCI-01/PCI-02: "could not confirm" is not "failed". */
+    @ParameterizedTest
+    @EnumSource(value = ChainVerdict.class, names = {"UNDETERMINED", "UNREADABLE"})
+    void submit_notConfirmed_staysProcessingAndIsLeftToReconciliation(ChainVerdict verdict) {
         mockHappyPath();
         // Interrupt the submitting thread from inside the first verification so
         // the retry loop's sleep aborts instantly instead of waiting ~6 s.
         when(stellarTxService.verifyTransactionOnChain(eq(TX_HASH), any(Order.class)))
                 .thenAnswer(inv -> {
                     Thread.currentThread().interrupt();
-                    return false;
+                    return verdict;
                 });
+
+        assertEquals("PROCESSING", service.submit(TENANT, USER, REQUEST).status());
+
+        verify(orderRepository).scheduleReconciliation(eq(TENANT), eq(ORDER_ID), any());
+        verify(orderRepository, never()).tryTransitionStatus(any(), any(), any(), any());
+        verify(orderRepository, never()).tryComplete(any(), any(), any(), any());
+        verifyNoInteractions(entitlementRepository);
+    }
+
+    @Test
+    void submit_failedOnLedger_failsOrderAtOnce() {
+        mockHappyPath();
+        when(stellarTxService.verifyTransactionOnChain(eq(TX_HASH), any(Order.class)))
+                .thenReturn(ChainVerdict.FAILED_ON_CHAIN);
 
         assertThrows(RuntimeException.class, () -> service.submit(TENANT, USER, REQUEST));
 
+        verify(stellarTxService, times(1)).verifyTransactionOnChain(any(), any());
         verify(orderRepository).tryTransitionStatus(TENANT, ORDER_ID, OrderStatus.PROCESSING, OrderStatus.FAILED);
-        verify(orderRepository, never()).tryComplete(any(), any(), any(), any());
         verifyNoInteractions(entitlementRepository);
     }
 

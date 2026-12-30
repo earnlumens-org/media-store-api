@@ -64,8 +64,9 @@ public interface OrderRepository {
 
     /**
      * Atomically completes an order from an arbitrary expected status
-     * (PROCESSING or FAILED) — used by payment reconciliation when an order's
-     * tx is found confirmed on-chain after a crash or a premature failure.
+     * (PROCESSING, FAILED or EXPIRED) — used by payment reconciliation when an
+     * order's tx is found confirmed on-chain after a crash, a premature failure
+     * or an expiry decided without a verdict of the chain.
      *
      * <p>The write that completes the order is also the one that enforces
      * that a Stellar tx hash backs at most one COMPLETED order: the database
@@ -105,11 +106,60 @@ public interface OrderRepository {
 
     // ── Payment reconciliation watchdog scans (deliberately cross-tenant) ──
 
-    /** Orders in {@code status} whose tx window closed before {@code cutoff} (stale PROCESSING). */
-    List<Order> findByStatusAndExpiresAtBefore(OrderStatus status, LocalDateTime cutoff, int limit);
+    /**
+     * Submitted orders in one status whose payment the chain has not settled yet
+     * and whose next check is due: every FAILED one, or the PROCESSING ones that
+     * no submission is working on (released to reconciliation, or with their tx
+     * window closed before {@code windowClosedBefore}). Never checked first,
+     * then the longest due. One status per scan, so that a pile of refused
+     * submissions cannot delay the payments that were really sent.
+     */
+    List<Order> findAwaitingChainVerdict(OrderStatus status, LocalDateTime now, LocalDateTime windowClosedBefore,
+                                         int limit);
 
-    /** Orders in {@code status} (FAILED re-check scan). */
-    List<Order> findByStatus(OrderStatus status, int limit);
+    /**
+     * Earlier payments of one buyer and kind that matter before charging them
+     * again: the ones still payable (PENDING); the submitted ones that are not
+     * settled for good (PROCESSING, FAILED, or EXPIRED with a check pending); and
+     * the COMPLETED ones that were not delivered yet or, if completed after
+     * {@code completedSince}, that the buyer is not known to have learnt about.
+     */
+    List<Order> findOpenAttemptsOfBuyer(String tenantId, String userId, TargetType targetType,
+                                        LocalDateTime completedSince);
+
+    /**
+     * EXPIRED orders that had reached submission and are due for a check: the
+     * ones closed on an absence that is not final yet and, if
+     * {@code includeWithoutVerdict}, the ones an earlier version closed without
+     * any verdict of the chain.
+     */
+    List<Order> findExpiredToCheckAgain(LocalDateTime now, boolean includeWithoutVerdict, int limit);
+
+    /** Records whether the buyer knows that this payment went through. */
+    void setBuyerInformed(String tenantId, String orderId, boolean informed);
+
+    /** Records that the buyer has what this order paid for. */
+    void markDelivered(String tenantId, String orderId, LocalDateTime deliveredAt);
+
+    /** COMPLETED orders not marked as delivered, newest first. */
+    List<Order> findPaidAndNotDelivered(int limit);
+
+    /** Same, for a buyer who has just read the outcome; does nothing if they had tried to pay again meanwhile. */
+    void buyerSawOutcome(String tenantId, String orderId);
+
+    /** Schedules the next check of an order. Does not touch its status. */
+    void scheduleReconciliation(String tenantId, String orderId, LocalDateTime nextReconcileAt);
+
+    /**
+     * Atomically closes an order as unpaid on a verdict of the chain:
+     * {@code expected} → EXPIRED.
+     *
+     * @param verdictAt   when the chain first proved it
+     * @param nextCheckAt when to check it again, or null if the closing is final
+     * @return the closed order, or empty if the current status did not match {@code expected}
+     */
+    Optional<Order> tryCloseUnpaid(String tenantId, String orderId, OrderStatus expected,
+                                   LocalDateTime verdictAt, LocalDateTime nextCheckAt);
 
     /**
      * Orders in {@code status} completed strictly after {@code cutoff},

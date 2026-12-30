@@ -154,20 +154,23 @@ public class PublishingQueueService {
         List<QueueItemStatusView> results = new ArrayList<>();
         for (String spaceId : validated) {
             PublishingQueueItem item = enqueueIntoSpace(tenantId, userId, entityType, entityId,
-                    spaces.get(spaceId), false);
+                    spaces.get(spaceId), null);
             results.add(toStatusView(tenantId, item, spaces.get(spaceId)));
         }
         return results;
     }
 
     /**
-     * Reserves a base slot (or a FastPass slot when {@code fastPass}) in the
+     * Reserves a base slot (or a FastPass slot when a payment backs it) in the
      * earliest OPEN block of the space, creating new blocks as needed, and
      * persists the queue item. Requirement 4: the block assignment is final.
+     *
+     * @param fastPassOrder the FastPass payment that this item delivers, or null
      */
     private PublishingQueueItem enqueueIntoSpace(String tenantId, String userId,
                                                  PublishingEntityType entityType, String entityId,
-                                                 Space space, boolean fastPass) {
+                                                 Space space, Order fastPassOrder) {
+        boolean fastPass = fastPassOrder != null;
         String spaceId = space.getId();
         for (int attempt = 0; attempt < BLOCK_CREATE_RETRIES; attempt++) {
             PublishingBlock block = fastPass
@@ -197,6 +200,9 @@ public class PublishingQueueService {
             item.setFastPass(fastPass);
             item.setPriorityFeeXlm(BigDecimal.ZERO);
             item.setEnqueuedAt(LocalDateTime.now(ZoneOffset.UTC));
+            if (fastPass) {
+                item.setAppliedOrderIds(new ArrayList<>(List.of(fastPassOrder.getId())));
+            }
             try {
                 return itemRepository.save(item);
             } catch (DuplicateKeyException e) {
@@ -284,7 +290,8 @@ public class PublishingQueueService {
             boolean fastPassAvailable = next == null
                     && blockRepository.findEarliestOpenBlock(tenantId, space.getId()).isPresent();
 
-            long waitingAhead = itemRepository.countActiveBySpace(tenantId, space.getId());
+            long waitingAhead = itemRepository.countActiveBySpace(
+                    tenantId, space.getId(), LocalDateTime.now(ZoneOffset.UTC));
             LocalDateTime publishAt;
             LocalDateTime lockAt;
             long sequence;
@@ -377,7 +384,7 @@ public class PublishingQueueService {
                 }
             }
             long earlierBlocks = itemRepository.countActiveBySpaceBeforeSequence(
-                    tenantId, item.getSpaceId(), item.getBlockSequence());
+                    tenantId, item.getSpaceId(), item.getBlockSequence(), LocalDateTime.now(ZoneOffset.UTC));
             aheadInSpace = earlierBlocks + (position == null ? 0 : position - 1);
         }
 
@@ -425,9 +432,9 @@ public class PublishingQueueService {
         }
         // Free the slot without moving anyone else (requirement 4).
         if (cancelled.get().isFastPass()) {
-            blockRepository.releaseFastPassSlot(tenantId, item.getBlockId());
+            blockRepository.releaseFastPassSlot(tenantId, cancelled.get().getBlockId());
         } else {
-            blockRepository.releaseBaseSlot(tenantId, item.getBlockId());
+            blockRepository.releaseBaseSlot(tenantId, cancelled.get().getBlockId());
         }
     }
 
@@ -436,7 +443,8 @@ public class PublishingQueueService {
     /**
      * Pre-payment validation for a Publish Priority Fee: the item must belong
      * to the caller, still be QUEUED and its block still OPEN (fees can be
-     * increased only until 1 minute before publication — requirement 6/9).
+     * increased only until 1 minute before publication — requirement 6/9), and
+     * the entity still be publishable.
      */
     public PublishingQueueItem requireBoostableItem(String tenantId, String userId, String itemId) {
         PublishingQueueItem item = itemRepository.findByTenantIdAndId(tenantId, itemId)
@@ -452,6 +460,7 @@ public class PublishingQueueService {
         if (block.getStatus() != PublishingBlockStatus.OPEN) {
             throw new IllegalStateException("BLOCK_LOCKED");
         }
+        portFor(item.getEntityType()).validateOwnedPublishable(tenantId, userId, item.getEntityId());
         return item;
     }
 
@@ -490,23 +499,26 @@ public class PublishingQueueService {
 
     /**
      * Applies a COMPLETED publishing order. Called by the payment pipeline on
-     * confirmation AND by the reconciliation watchdog — both paths are
-     * idempotent (fee: appliedOrderIds guard; FastPass: active-item dedupe).
+     * confirmation AND by the reconciliation watchdog until it succeeds, so it is
+     * idempotent: the item keeps the ids of the orders it already delivered.
+     *
+     * @return whether the effect was missing and has been applied now
      */
-    public void applyPaymentEffect(Order order) {
-        if (order.getTargetType() == TargetType.PUBLISH_FEE) {
-            applyFeePayment(order);
-        } else if (order.getTargetType() == TargetType.PUBLISH_FAST_PASS) {
-            applyFastPassPayment(order);
-        }
+    public boolean applyPaymentEffect(Order order) {
+        return switch (order.getTargetType()) {
+            case PUBLISH_FEE -> applyFeePayment(order);
+            case PUBLISH_FAST_PASS -> applyFastPassPayment(order);
+            default -> false;
+        };
     }
 
     /**
-     * Requirement 6: cumulative fee, applied atomically. If the payment
-     * confirms after the block locked, the fee is still recorded (payments
-     * are irreversible) but the frozen order does not change.
+     * Requirement 6: cumulative fee, applied atomically. The network only takes
+     * fees until the block locks, so one confirmed later was paid in time and
+     * counts: a locked block is ranked when it is published, and whatever of it
+     * was already published is put in order now.
      */
-    private void applyFeePayment(Order order) {
+    private boolean applyFeePayment(Order order) {
         Optional<PublishingQueueItem> updated = itemRepository.tryApplyFeePayment(
                 order.getTenantId(), order.getPublishQueueItemId(), order.getId(),
                 order.getAmountXlm(), LocalDateTime.now(ZoneOffset.UTC));
@@ -518,6 +530,42 @@ public class PublishingQueueService {
                     order.getAmountXlm(), order.getPublishQueueItemId(),
                     updated.get().getPriorityFeeXlm());
         }
+        itemRepository.findByTenantIdAndId(order.getTenantId(), order.getPublishQueueItemId())
+                .flatMap(item -> blockRepository.findByTenantIdAndId(order.getTenantId(), item.getBlockId()))
+                .ifPresent(this::reorderPublished);
+        return updated.isPresent();
+    }
+
+    /**
+     * Gives the items of a block already published the positions their fees
+     * bought. Called after a fee is recorded and before a block is closed as
+     * published, so whichever of the two happens last sees the other. Several may
+     * run at once: each one reads again after writing, and whoever wrote an order
+     * that a new fee had made old corrects it.
+     */
+    void reorderPublished(PublishingBlock block) {
+        List<PublishingQueueItem> items = publishedInOrder(block);
+        List<String> written;
+        do {
+            for (int i = 0; i < items.size(); i++) {
+                PublishingQueueItem item = items.get(i);
+                portFor(item.getEntityType()).moveWithinBlock(block.getTenantId(), item.getEntityId(),
+                        item.getSpaceId(), block.getPublishAt(), positionTimestamp(block.getPublishAt(), i + 1, items.size()));
+            }
+            written = items.stream().map(PublishingQueueItem::getId).toList();
+            items = publishedInOrder(block);
+        } while (!items.stream().map(PublishingQueueItem::getId).toList().equals(written));
+    }
+
+    private List<PublishingQueueItem> publishedInOrder(PublishingBlock block) {
+        return itemRepository.findByBlockIdAndStatus(
+                        block.getTenantId(), block.getId(), PublishingQueueItemStatus.PUBLISHED)
+                .stream().sorted(BLOCK_ORDER).toList();
+    }
+
+    /** The newest-first feed shows a block in position order: the first gets the newest timestamp. */
+    static LocalDateTime positionTimestamp(LocalDateTime publishAt, int position, int total) {
+        return publishAt.plusNanos((total - (long) position) * 1_000_000L);
     }
 
     /**
@@ -525,29 +573,73 @@ public class PublishingQueueService {
      * (adds one slot), never position. If the next block locked while the
      * payment settled, the item lands in the following block.
      */
-    private void applyFastPassPayment(Order order) {
+    private boolean applyFastPassPayment(Order order) {
         String tenantId = order.getTenantId();
         PublishingEntityType entityType = PublishingEntityType.valueOf(order.getPublishEntityType());
         String entityId = order.getPublishEntityId();
         String spaceId = order.getPublishSpaceId();
 
-        // Idempotency / dedupe: skip when an active item already exists or the
-        // entity is already visible in the space.
-        if (itemRepository.findActiveByEntityAndSpace(tenantId, entityType, entityId, spaceId).isPresent()) {
-            logger.info("[PublishingQueue] FastPass order {}: entity already queued — idempotent no-op", order.getId());
-            return;
+        List<PublishingQueueItem> items = itemRepository.findByEntity(tenantId, entityType, entityId).stream()
+                .filter(i -> spaceId.equals(i.getSpaceId())).toList();
+        if (items.stream().anyMatch(i -> delivers(i, order))) {
+            logger.info("[PublishingQueue] FastPass order {} already delivered — idempotent no-op", order.getId());
+            return false;
+        }
+        Optional<PublishingQueueItem> queued = items.stream().filter(PublishingQueueItem::isActive).findFirst();
+        if (queued.isPresent()) {
+            return moveForward(queued.get(), order);
         }
         SpacePublicationPort port = portFor(entityType);
         if (port.isPublishedToSpace(tenantId, entityId, spaceId)) {
             logger.info("[PublishingQueue] FastPass order {}: entity already published to space — no-op", order.getId());
-            return;
+            return false;
         }
         Space space = spaceRepository.findByTenantIdAndId(tenantId, spaceId)
                 .orElseThrow(() -> new IllegalStateException("SPACE_NOT_FOUND"));
         PublishingQueueItem item = enqueueIntoSpace(tenantId, order.getUserId(),
-                entityType, entityId, space, true);
+                entityType, entityId, space, order);
         logger.info("[PublishingQueue] FastPass order {} placed entity {} into block seq {} of space {}",
                 order.getId(), entityId, item.getBlockSequence(), spaceId);
+        return true;
+    }
+
+    /**
+     * Items created before they recorded the order that paid for them are matched
+     * by date: no other FastPass can have created one, because none is charged
+     * while this order is not delivered.
+     */
+    private static boolean delivers(PublishingQueueItem item, Order order) {
+        return item.getAppliedOrderIds().contains(order.getId())
+                || item.isFastPass() && order.getCompletedAt() != null
+                        && !item.getEnqueuedAt().isBefore(order.getCompletedAt());
+    }
+
+    /**
+     * The owner queued the entity for free while their FastPass was being
+     * confirmed: it moves to the next block, with the fees it has, unless it was
+     * already going to be published by then.
+     */
+    private boolean moveForward(PublishingQueueItem item, Order order) {
+        String tenantId = item.getTenantId();
+        Optional<PublishingBlock> next = blockRepository.findEarliestOpenBlock(tenantId, item.getSpaceId())
+                .filter(block -> block.getSequence() < item.getBlockSequence());
+        if (item.isFastPass() || next.isEmpty()) {
+            logger.info("[PublishingQueue] FastPass order {}: entity already in the next block", order.getId());
+            return false;
+        }
+        String to = next.get().getId();
+        if (blockRepository.tryAddFastPassSlot(tenantId, to).isEmpty()) {
+            throw new IllegalStateException("QUEUE_CONTENTION"); // it has just locked: tried again with the one after it
+        }
+        if (itemRepository.tryMoveWithFastPass(
+                tenantId, item.getId(), item.getBlockId(), next.get(), order.getId()).isEmpty()) {
+            blockRepository.releaseFastPassSlot(tenantId, to);
+            throw new IllegalStateException("QUEUE_CONTENTION"); // cancelled or locked meanwhile: tried again as it is now
+        }
+        blockRepository.releaseBaseSlot(tenantId, item.getBlockId());
+        logger.info("[PublishingQueue] FastPass order {} moved item {} to block seq {}",
+                order.getId(), item.getId(), next.get().getSequence());
+        return true;
     }
 
     // ─────────────────────────────────────────────────────────── helpers ──

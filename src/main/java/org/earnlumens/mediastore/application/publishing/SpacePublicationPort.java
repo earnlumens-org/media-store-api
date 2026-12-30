@@ -31,7 +31,21 @@ public interface SpacePublicationPort {
      * publication timestamp. Idempotent (safe on scheduler crash-rerun).
      *
      * @return true when the entity is now (or already was) visible in the
-     *         space; false when it no longer qualifies (item is discarded).
+     *         space; false when it does not qualify now
      */
     boolean publishToSpace(String tenantId, String entityId, String spaceId, LocalDateTime spacePublishedAt);
+
+    /**
+     * True when the owner withdrew the entity, or it no longer exists: it gives up
+     * its place in the queue. While moderation holds it, it does not.
+     */
+    boolean isWithdrawn(String tenantId, String entityId);
+
+    /**
+     * Moves an entity already visible in the space to another position within
+     * the block that published it: only while its timestamp is still one of that
+     * block ({@code blockPublishAt} and the second after it).
+     */
+    void moveWithinBlock(String tenantId, String entityId, String spaceId, LocalDateTime blockPublishAt,
+                         LocalDateTime spacePublishedAt);
 }

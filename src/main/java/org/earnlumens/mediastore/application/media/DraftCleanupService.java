@@ -52,7 +52,7 @@ public class DraftCleanupService {
     }
 
     /**
-     * Finds and deletes orphaned DRAFT entries older than 24 hours with no assets.
+     * Finds and deletes orphaned DRAFT entries older than 24 hours with no assets that were never published.
      *
      * @return statistics about the cleanup operation
      */
@@ -69,6 +69,9 @@ public class DraftCleanupService {
         int deleted = 0;
 
         for (Entry entry : staleDrafts) {
+            if (entry.getPublishedAt() != null) {
+                continue; // it was on sale before going back to draft: somebody may have bought it
+            }
             boolean hasAssets = !assetRepository
                     .findByTenantIdAndEntryId(entry.getTenantId(), entry.getId())
                     .isEmpty();

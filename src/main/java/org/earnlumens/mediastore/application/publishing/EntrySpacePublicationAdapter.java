@@ -52,4 +52,22 @@ public class EntrySpacePublicationAdapter implements SpacePublicationPort {
                                   LocalDateTime spacePublishedAt) {
         return entryRepository.addSpacePublication(tenantId, entityId, spaceId, spacePublishedAt);
     }
+
+    @Override
+    public boolean isWithdrawn(String tenantId, String entityId) {
+        return entryRepository.findByTenantIdAndId(tenantId, entityId)
+                .map(entry -> switch (entry.getStatus()) {
+                    case UNLISTED, ARCHIVED, DELETED -> true;
+                    // A draft was published once to be in the queue: it was rejected, and is being corrected.
+                    case DRAFT, IN_REVIEW, APPROVED, PUBLISHED, REJECTED, SUSPENDED -> false;
+                })
+                .orElse(true);
+    }
+
+    @Override
+    public void moveWithinBlock(String tenantId, String entityId, String spaceId, LocalDateTime blockPublishAt,
+                                LocalDateTime spacePublishedAt) {
+        entryRepository.moveSpacePublication(tenantId, entityId, spaceId,
+                blockPublishAt, blockPublishAt.plusSeconds(1), spacePublishedAt);
+    }
 }

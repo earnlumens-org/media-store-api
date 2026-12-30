@@ -3,6 +3,7 @@ package org.earnlumens.mediastore.application.payment;
 import com.mongodb.client.MongoClient;
 import org.bson.Document;
 import org.earnlumens.mediastore.application.payment.PaymentService.ReconcileOutcome;
+import org.earnlumens.mediastore.application.payment.StellarTransactionService.ChainVerdict;
 import org.earnlumens.mediastore.application.plan.PlanOrderService;
 import org.earnlumens.mediastore.application.publishing.PublishingQueueService;
 import org.earnlumens.mediastore.domain.media.dto.request.PreparePaymentRequest;
@@ -189,7 +190,7 @@ class TxHashAntiReplayIntegrationTest {
             if (meetOnChainConfirmation) {
                 meet();
             }
-            return true;
+            return ChainVerdict.CONFIRMED;
         });
         when(stellar.isAccountActiveCached(anyString())).thenReturn(true);
         when(stellar.buildTransaction(anyString(), any(), anyList(), anyString())).thenAnswer(inv ->
@@ -242,6 +243,14 @@ class TxHashAntiReplayIntegrationTest {
             order.setCollectionId("collection-" + n);
         } else {
             order.setEntryId("entry-" + n);
+        }
+        if (type == TargetType.ENTRY || type == TargetType.COLLECTION) {
+            purchasable(type, n);
+        }
+        if (type == TargetType.PUBLISH_FEE || type == TargetType.PUBLISH_FAST_PASS) {
+            order.setPublishEntityType("ENTRY");
+            order.setPublishEntityId("entry-" + n);
+            order.setPublishSpaceId("space-1");
         }
         order.setAmountXlm(new BigDecimal("5"));
         order.setBuyerWallet(WALLET);
@@ -516,7 +525,8 @@ class TxHashAntiReplayIntegrationTest {
         DistributedLockService lock = mock(DistributedLockService.class);
         when(lock.tryAcquire(anyString(), any())).thenReturn(true);
 
-        new PaymentReconciliationWatchdog(orderRepository, entitlementRepository, paymentService, lock, 24).run();
+        new PaymentReconciliationWatchdog(orderRepository, entitlementRepository, paymentService, planOrderService,
+                lock, true, 24).run();
 
         assertThat(List.of(statusOf(a), statusOf(b)))
                 .containsExactlyInAnyOrder(OrderStatus.COMPLETED, OrderStatus.EXPIRED);
@@ -626,7 +636,8 @@ class TxHashAntiReplayIntegrationTest {
         createUniqueIndexes();
         DistributedLockService lock = mock(DistributedLockService.class);
         when(lock.tryAcquire(anyString(), any())).thenReturn(true);
-        new PaymentReconciliationWatchdog(orderRepository, entitlementRepository, paymentService, lock, 24).run();
+        new PaymentReconciliationWatchdog(orderRepository, entitlementRepository, paymentService, planOrderService,
+                lock, true, 24).run();
 
         assertThat(statusOf(paid)).isEqualTo(OrderStatus.COMPLETED);
         assertThat(entitlementRepository.findOrderIdsWithEntitlements(List.of(paid.getId())))
@@ -667,7 +678,12 @@ class TxHashAntiReplayIntegrationTest {
         assertThat(planRepository.count()).isEqualTo(1);
 
         createUniqueIndexes();
-        planOrderService.prepare("tenant-a", BUYER, "MONTHLY", WALLET);
+        // Recovering it is all this prepare does: no second purchase is opened (PCI-01).
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> planOrderService.prepare("tenant-a", BUYER, "MONTHLY", WALLET))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("PAYMENT_IN_PROGRESS");
+        assertThat(planRepository.count()).isEqualTo(1);
 
         assertThat(statusOf(paid)).isEqualTo("COMPLETED");
         assertThat(completedWith("plan_orders", CompletedTxHashIndex.canonical(txHash))).isEqualTo(1);
